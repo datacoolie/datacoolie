@@ -7,7 +7,7 @@ description: Build a minimum-valid DataCoolie metadata JSON file from scratch �
 
 **Prerequisites** · Python 3.11+ and the matching DataCoolie release with
 the `polars-delta` extra. Follow [Installation](../getting-started/installation.md)
-to select the interpreter and install `datacoolie[polars-delta]==0.2.0`.
+to select the interpreter and install DataCoolie with the `polars-delta` extra.
 
 **End state** · A valid `metadata.json`, two sample CSV rows written to Delta,
 and an independent readback that still contains two business rows after a rerun.

@@ -12,13 +12,12 @@ from datacoolie.core.constants import DataFlowStatus
 from datacoolie.core.exceptions import ConfigurationError, DataCoolieError
 from datacoolie.core.models.dataflow import DataFlow
 from datacoolie.engines.contracts.quality import QualityCapability
-from datacoolie.metadata.documents.quality import ResolvedInlineQuality
+from datacoolie.metadata.resolution.quality import ResolvedInlineQuality
 from datacoolie.orchestration.execution._quality_paths import check_quality_isolation, local_quality_path
 from datacoolie.orchestration.execution.runtime import AttemptRuntimeInfo
 from datacoolie.platforms.local_platform import LocalPlatform
 from datacoolie.quality.execution import evaluate_inline
-from datacoolie.quality.results import ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
-from datacoolie.quality.results._records import ReceiptRecord
+from datacoolie.quality.results import ReceiptRecord, ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
 from datacoolie.quality.results._wire import WIRE_CODE
 from datacoolie.quality.results.jsonl import JsonlResultSink
 from datacoolie.utils.time import utc_now

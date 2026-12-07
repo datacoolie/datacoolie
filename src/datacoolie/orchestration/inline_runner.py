@@ -29,7 +29,7 @@ from datacoolie.orchestration.execution._inline_delivery import (
 )
 from datacoolie.orchestration.execution._quality_paths import check_quality_isolation, local_quality_path
 from datacoolie.quality.results import validate_bundle, validate_stage_pair
-from datacoolie.quality.results._jsonl_local import PartConflict, sync_directory
+from datacoolie.platforms.local_durable_io import PartConflict
 from datacoolie.quality.results._wire import WIRE_CODE, utc
 from datacoolie.utils.identity import normalize_workspace_id
 from datacoolie.utils.time import utc_now
@@ -236,16 +236,14 @@ def retry_result(root: Path, state_id: str, batch_id: str) -> dict:
     try:
         deployment = Deployment.open(root, state_id)
         directory = deployment.batches / digest(batch_id.encode())
-        final = completed(directory, state_id)
-        sync_directory(directory)
     except _STATE_ERRORS:
         return {"disposition": "RECONCILE_REQUIRED"}
-    if final["version"] == 1:
-        return {"disposition": "DELIVERY", "delivery": {"status": "NOT_RETRYABLE"}}
     try:
-        delivery = deliver_result(directory, final)
+        delivery = deliver_result(directory, state_id)
     except (*_STATE_ERRORS, DataCoolieError):
         delivery = {"status": "UNKNOWN", "error_code": "INLINE_RECEIPT_WRITE"}
+    if delivery is None:
+        return {"disposition": "RECONCILE_REQUIRED"}
     return {"disposition": "DELIVERY", "delivery": delivery}
 
 
@@ -316,8 +314,14 @@ def _worker(
         # Logger activation still follows source and output isolation checks.
         provider.configure_context(MetadataProviderStartupContext(platform=platform, log_base_path=log_base_path))
     authored = deployment.settings.get("quarantine_default")
-    selection = provider.get_inline_quality(deployment.settings["flow"],
-                                            quarantine_default=QualityTarget(**authored) if authored is not None else None)
+    quality_provider = provider.quality_metadata_provider()
+    if quality_provider is None:
+        raise ConfigurationError("Inline metadata provider does not support Quality selections",
+                                 details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
+    selection = quality_provider.get_inline_quality(
+        deployment.settings["flow"],
+        quarantine_default=QualityTarget(**authored) if authored is not None else None,
+    )
     action = selection.binding.policy.actions.inline
     selected_action = action.action if action is not None else None
     paired = claim["version"] == 2
@@ -342,6 +346,7 @@ def _worker(
         admission = InlineWriterAdmission(deployment, directory, descriptors, claim, driver._create_destination_writer)
         runtime = driver._qualify_inline_quality(
             deployment.settings["flow"], stage_root=stage, writer_admission=admission, sink=sink,
+            resolved_selection=selection,
         )
     if admission.effect == "INVOKED_UNKNOWN":
         return
@@ -382,7 +387,7 @@ def _worker(
             final["row_counts"] = asdict(outcome.row_counts) if outcome is not None else None
     record(directory / "final.json", final)
     if has_delivery_projection and final["delivery"]["state"] == "PREPARED":
-        deliver_result(directory, completed(directory, state_id), initial=True)
+        deliver_result(directory, state_id, initial=True)
     elif receipt is not None:
         store_receipt(directory / "receipt.json", final, receipt)
 

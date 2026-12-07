@@ -346,6 +346,21 @@ def test_confirmed_empty_census_and_independent_count(
     assert spark.facts.overall_verdict == overall
 
 
+def test_all_monitoring_checks_incomplete_has_one_verdict(spark35, quality_engines, quality_mode):
+    import polars as pl
+    from pyspark.sql import types as st
+
+    polars, _ = _evaluate_pair(
+        quality_engines,
+        _frames(spark35, [(1,)], [("x", pl.Int64, st.LongType())]),
+        _definition([_check("monitor", "not_null", "removed", monitoring_only=True)]),
+        quality_mode,
+    )
+    assert (polars.facts.evaluation_status, polars.facts.overall_verdict) == ("FAILED", "UNDETERMINED")
+    check, = polars.facts.checks
+    assert (check.outcome, check.reason_code) == ("ERROR", "COLUMN_MISSING")
+
+
 @pytest.mark.parametrize(("rate", "outcome"), [
     (Decimal("0.5"), "PASS"),
     (Decimal("0.4999999999999999999999999999999999999"), "FAIL"),

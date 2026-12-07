@@ -300,7 +300,14 @@ def _validate_quality_args(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("Standalone Quality requires an assessment name and a non-negative --quality-version")
     if args.engine != "polars" or args.platform != "local" or args.metadata_source != "file":
         parser.error("Standalone Quality requires Polars, LocalPlatform and FileProvider")
-    if args.stage is not None or args.replay_start or args.replay_end or args.dataflow or args.dry_run:
+    replay_options = (
+        args.replay_start is not None,
+        args.replay_end is not None,
+        bool(args.replay_chunk_interval),
+        args.replay_save_watermark,
+        args.replay_chunk_column is not None,
+    )
+    if args.stage is not None or any(replay_options) or args.dataflow or args.dry_run:
         parser.error("Standalone Quality requires a dedicated invocation")
     if args.metadata_document is not None or args.metadata_bindings or args.engine_setup_function or args.storage_options:
         parser.error("Standalone Quality requires prepared local metadata and a local Delta connection")

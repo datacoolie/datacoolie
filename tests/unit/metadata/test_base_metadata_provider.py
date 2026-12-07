@@ -151,6 +151,13 @@ def _dataflow(
 
 
 class TestBaseMetadataProviderABC:
+    def test_quality_metadata_capability_is_unsupported_by_default(self) -> None:
+        provider = StubProvider()
+        try:
+            assert provider.quality_metadata_provider() is None
+        finally:
+            provider.close()
+
     """Cannot instantiate the ABC directly."""
 
     def test_cannot_instantiate(self) -> None:

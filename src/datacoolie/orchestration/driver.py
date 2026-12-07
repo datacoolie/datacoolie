@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
     from datacoolie.orchestration.execution.inline_quality import InlineQualification
     from datacoolie.orchestration.execution.standalone_quality import StandaloneQualityOutcome
+    from datacoolie.metadata.resolution.quality import ResolvedInlineQuality
     from datacoolie.quality.results.jsonl import JsonlResultSink
     from datacoolie.core.models.connection import Connection
 
@@ -1093,7 +1094,7 @@ class DataCoolieDriver:
         isolated from business data and ETL state. To defer all logging I/O
         until assessment preflight, pass the Quality log root to this call.
         """
-        from datacoolie.metadata.file_provider import FileProvider
+        from datacoolie.metadata.base import BaseMetadataProvider
         from datacoolie.platforms.local_platform import LocalPlatform
 
         with self._driver_operation("run_quality"):
@@ -1106,8 +1107,12 @@ class DataCoolieDriver:
                                          details={"reason_code": "ASSESSMENT_NAME_REQUIRED"})
             provider = self._metadata_provider
             platform = self._engine.platform
-            if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
-                raise ConfigurationError("Standalone Quality requires FileProvider and LocalPlatform",
+            if not isinstance(provider, BaseMetadataProvider) or not isinstance(platform, LocalPlatform):
+                raise ConfigurationError("Standalone Quality requires a metadata provider and LocalPlatform",
+                                         details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
+            quality_provider = provider.quality_metadata_provider()
+            if quality_provider is None:
+                raise ConfigurationError("Metadata provider does not support Quality selections",
                                          details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
             from datacoolie.engines.contracts.quality import QualityCapability
 
@@ -1117,14 +1122,14 @@ class DataCoolieDriver:
                                          details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"})
             from datacoolie.orchestration.execution.standalone_quality import run_assessment
 
-            selection = provider.get_quality_assessment(assessment_name, workspace_id=workspace_id)
+            selection = quality_provider.get_quality_assessment(assessment_name, workspace_id=workspace_id)
             log_roots = tuple(session.config.output_path for session in self._session_loggers
                               if session.config.output_path)
             return run_assessment(
                 self._engine, platform, selection, version=version, started_at=started_at,
                 recovery_root=fspath(recovery_root) if recovery_root is not None else None,
                 log_base_path=fspath(log_base_path) if log_base_path is not None else self._effective_log_base_path,
-                protected_roots=provider.quality_protected_paths(), existing_log_roots=log_roots,
+                protected_roots=quality_provider.quality_protected_paths(), existing_log_roots=log_roots,
                 resolve_secrets=self._resolve_secrets_for_connection,
             )
 
@@ -1425,32 +1430,40 @@ class DataCoolieDriver:
         observe_candidate: Callable[[Any], None] | None = None,
         sink: JsonlResultSink | None = None,
         writer_admission: InlineWriterAdmission | None = None,
+        resolved_selection: ResolvedInlineQuality | None = None,
     ) -> DataFlowRuntimeInfo:
         """Run one internal Inline qualification through Source and Transform."""
         from pathlib import Path
 
-        from datacoolie.metadata.file_provider import FileProvider
+        from datacoolie.metadata.base import BaseMetadataProvider
         from datacoolie.platforms.local_platform import LocalPlatform
 
         with self._driver_operation("qualify_inline_quality"):
             provider, platform = self._metadata_provider, self._engine.platform
-            if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
-                raise ConfigurationError("Inline qualification requires FileProvider and LocalPlatform")
+            if not isinstance(provider, BaseMetadataProvider) or not isinstance(platform, LocalPlatform):
+                raise ConfigurationError("Inline qualification requires a metadata provider and LocalPlatform")
+            quality_provider = provider.quality_metadata_provider()
+            if quality_provider is None:
+                raise ConfigurationError("Metadata provider does not support Quality selections",
+                                         details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
             from datacoolie.orchestration.execution.inline_quality import InlineQualification
 
             if self._config.dry_run:
                 raise ConfigurationError("Inline qualification requires live execution")
-            quarantine_default = writer_admission.quarantine_default if writer_admission is not None else None
-            selection = (provider.get_inline_quality(dataflow_id, quarantine_default=quarantine_default)
-                         if quarantine_default is not None else provider.get_inline_quality(dataflow_id))
+            if resolved_selection is None:
+                quarantine_default = writer_admission.quarantine_default if writer_admission is not None else None
+                resolved_selection = (quality_provider.get_inline_quality(dataflow_id,
+                                      quarantine_default=quarantine_default)
+                                      if quarantine_default is not None
+                                      else quality_provider.get_inline_quality(dataflow_id))
             log_roots = tuple(session.config.output_path for session in self._session_loggers
                               if session.config.output_path)
             qualification = InlineQualification(
-                self._engine, platform, selection, Path(stage_root), observe_candidate,
-                protected_paths=(*provider.quality_protected_paths(), *log_roots), sink=sink,
+                self._engine, platform, resolved_selection, Path(stage_root), observe_candidate,
+                protected_paths=(*quality_provider.quality_protected_paths(), *log_roots), sink=sink,
                 writer_admission=writer_admission,
             )
-            flow = selection.flow
+            flow = resolved_selection.flow
             # Local-path preflight has excluded queries and secret resolution.
             prepared = PreparedDataFlow(metadata=flow, execution=flow.model_copy(deep=True))
             return run_prepared_execution(

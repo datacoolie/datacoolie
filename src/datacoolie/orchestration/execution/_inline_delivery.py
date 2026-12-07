@@ -8,15 +8,13 @@ from uuid import uuid4
 
 from datacoolie.core.exceptions import ConfigurationError, DataCoolieError
 from datacoolie.core.models.connection import Connection
-from datacoolie.metadata.documents.quality import ResolvedInlineQuality
-from datacoolie.orchestration.execution._inline_claims import ext4_directory, inode, read_record, record
+from datacoolie.metadata.resolution.quality import ResolvedInlineQuality
+from datacoolie.orchestration.execution._inline_claims import completed, ext4_directory, inode, read_record, record
 from datacoolie.orchestration.execution._quality_paths import check_quality_isolation, local_quality_path
 from datacoolie.platforms.local_platform import LocalPlatform
-from datacoolie.quality.results import ResultBundle, build_receipt, validate_receipt
-from datacoolie.quality.results._jsonl_local import PartConflict
-from datacoolie.quality.results._records import ReceiptRecord
-from datacoolie.quality.results._wire import wire_id
-from datacoolie.quality.results.jsonl import JsonlResultSink, PartDelivery
+from datacoolie.quality.results import ReceiptRecord, ResultBundle, build_receipt, terminal_publication_id, validate_receipt
+from datacoolie.platforms.local_durable_io import PartConflict, sync_directory
+from datacoolie.quality.results.jsonl import JsonlResultSink, ManagedResultRef, PartDelivery, VerifiedManagedResult
 
 
 def resolve_sink(
@@ -55,14 +53,14 @@ def prepare_result(
     try:
         if root_evidence(sink) != roots:
             raise OSError("Inline publication storage changed")
-        prepared = sink._prepare_managed(bundle, datetime.fromisoformat(started_at), part_id)
+        prepared = sink.prepare_managed(bundle, datetime.fromisoformat(started_at), part_id)
     except (DataCoolieError, OSError, ValueError):
         receipt = build_receipt("best_effort", bundle=bundle, status="FAILED", error_code="INLINE_PART_PREPARE")
     else:
-        if isinstance(prepared, str):
+        if isinstance(prepared, ManagedResultRef):
             return {
-                "state": "PREPARED", "part_id": part_id, "envelope_sha256": prepared,
-                "publication_id": bundle.publication_id, "roots": roots,
+                "state": "PREPARED", "part_id": prepared.part_id, "envelope_sha256": prepared.envelope_digest,
+                "publication_id": prepared.publication_id, "roots": roots,
             }, None
         assert isinstance(prepared, PartDelivery)
         receipt, = prepared.receipts
@@ -74,8 +72,16 @@ def store_receipt(path: Path, final: dict, receipt: ReceiptRecord) -> None:
                   "receipt": receipt})
 
 
-def deliver_result(directory: Path, final: dict, *, initial: bool = False) -> dict:
-    """Deliver only the exact envelope named by a verified business final."""
+def deliver_result(directory: Path, state_id: str, *, initial: bool = False) -> dict | None:
+    """Verify the business final once and deliver only its exact envelope."""
+    try:
+        final = completed(directory, state_id)
+        if not initial:
+            sync_directory(directory)
+    except (OSError, ValueError, KeyError, TypeError, PartConflict):
+        return None
+    if final["version"] == 1:
+        return {"status": "NOT_RETRYABLE"}
     delivery = final["delivery"]
     if delivery["state"] != "PREPARED":
         return {"status": "NOT_RETRYABLE"}
@@ -93,10 +99,10 @@ def deliver_result(directory: Path, final: dict, *, initial: bool = False) -> di
                 "quality_run_id": final["quality_run_id"], "dataflow_run_id": final["dataflow_run_id"],
                 "overall_verdict": final["verdict"], "action_outcome": final["action_outcome"],
             }
-        result = sink._deliver_managed(
+        reference = ManagedResultRef(
             part_id, delivery["envelope_sha256"], delivery["publication_id"], f"sha256:{final['terminal_sha256']}",
-            expected_run=expected_run,
         )
+        result = sink.deliver_managed(resolve_verified_final=lambda: VerifiedManagedResult(reference, expected_run))
     except (DataCoolieError, OSError, ValueError, KeyError, TypeError):
         return {"status": "UNKNOWN", "part_id": part_id, "error_code": "INLINE_PART_UNAVAILABLE"}
     receipt, = result.receipts
@@ -119,7 +125,7 @@ def _receipt_observation(path: Path, final: dict) -> dict:
     validate_receipt(receipt)
     if (saved["invocation_id"] != final["invocation_id"] or saved["part_id"] != delivery.get("part_id")
             or receipt["mode"] != "best_effort" or receipt["stage"] != "terminal"
-            or receipt["publication_id"] != wire_id("publication", final["quality_run_id"], "terminal")
+            or receipt["publication_id"] != terminal_publication_id(final["quality_run_id"])
             or (delivery["state"] == "FAILED" and (receipt["status"] != "FAILED"
                 or receipt["error_code"] != delivery["error_code"]))
             or (path.name == "confirmed.json" and receipt["status"] != "CONFIRMED")

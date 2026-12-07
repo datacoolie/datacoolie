@@ -60,10 +60,6 @@ class PolarsInlineSnapshot:
     def table_id(self) -> str:
         return self.projection[3]
 
-    @property
-    def schema(self):
-        return self.projection[5]
-
 
 @dataclass(slots=True, eq=False, weakref_slot=True)
 class _StageLease:
@@ -222,7 +218,7 @@ class _PolarsInlineQualityStorage(InlineQualityStorage[pl.LazyFrame]):
     def inspect_delta_snapshot(self, path: Path, *, version: int | None = None) -> PolarsInlineSnapshot:
         if QualityCapability.INLINE_C2 not in self._adapter.capabilities():
             raise self._engine._unsupported_quality(QualityCapability.INLINE_C2)
-        from datacoolie.engines._polars.quality_stage import qualification_snapshot
+        from datacoolie.engines._polars.delta_files import qualification_snapshot
 
         return PolarsInlineSnapshot(
             qualification_snapshot(self._engine.delta, path, version=version)

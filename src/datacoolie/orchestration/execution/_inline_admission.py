@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from datacoolie.core.models.dataflow import DataFlow
     from datacoolie.destinations.base import BaseDestinationWriter
     from datacoolie.engines.contracts.quality import InlineDeltaSnapshot
-    from datacoolie.metadata.documents.quality import ResolvedInlineQuality
+    from datacoolie.metadata.resolution.quality import ResolvedInlineQuality
     from datacoolie.orchestration.execution.inline_quality import InlineQualification
     from datacoolie.quality.results import ResultBundle
 

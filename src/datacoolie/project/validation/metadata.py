@@ -222,7 +222,7 @@ def validate_metadata_document(
     )
     if has_quality_metadata(metadata) and not quality_duplicate:
         try:
-            from datacoolie.metadata.documents.quality import build_quality_metadata
+            from datacoolie.metadata.resolution.quality import build_quality_metadata
 
             quality_origins: dict[int, str] = {}
             for section in QUALITY_SECTION_KEYS:

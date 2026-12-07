@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from datacoolie.quality.results._jsonl_local import put_immutable, read_bytes, sync_directory
+from datacoolie.platforms.local_durable_io import put_immutable, read_bytes, sync_directory
 from datacoolie.quality.results._wire import WIRE_CODE, WIRE_DIGEST, wire_id
 
 MAX_RECORD = 64 * 1024
@@ -24,6 +24,7 @@ KEY = re.compile(r"[a-f0-9]{64}")
 BATCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _NATIVE_WRITER_VERSIONS = {"polars": "1.40.1", "deltalake": "1.5.1"}
 _OWNER_FILE = ".datacoolie-inline-owner.json"
+_PROVISION_INTENT = "provision-intent.json"
 
 
 def require_native_writer() -> None:
@@ -137,7 +138,9 @@ class Deployment:
     ) -> str:
         if fresh_targets is not True:
             raise ValueError("Inline provisioning requires confirmed fresh target ownership")
-        ext4_directory(root.parent)
+        mount = ext4_directory(root.parent)
+        if root.parent / root.name != root or root.name in ("", ".."):
+            raise OSError("Inline Writer deployment requires a canonical path")
         if not flow or len(flow) > 256 or (workspace is not None and len(workspace) > 256):
             raise ValueError("Invalid Inline Writer flow or workspace")
         main = target_settings(target, table_id)
@@ -145,13 +148,29 @@ class Deployment:
         targets = tuple(Path(binding["target"]) for binding in bindings)
         with target_leases(targets) as descriptors:
             for path, binding, fd in zip(targets, bindings, descriptors, strict=True):
-                if (os.path.lexists(path / _OWNER_FILE) or inode(os.fstat(fd)) != binding["target_inode"]
+                if (inode(os.fstat(fd)) != binding["target_inode"]
                         or target_settings(path, binding["table_id"]) != binding):
-                    raise OSError("Inline Writer target already assigned or changed")
-            root.mkdir(mode=0o700)
+                    raise OSError("Inline Writer target changed")
             batches = root / "batches"
-            batches.mkdir(mode=0o700)
-            state_id = uuid4().hex
+            intent = root / _PROVISION_INTENT
+            final = root / "deployment.json"
+            if os.path.lexists(root):
+                if ext4_directory(root) != mount or ext4_directory(batches) != mount:
+                    raise OSError("Inline Writer provisioning storage changed")
+                try:
+                    prior = read_record(intent)
+                except FileNotFoundError as exc:
+                    raise OSError("Existing Inline Writer root has no provisioning intent") from exc
+                state_id = prior["state_id"]
+                if not isinstance(state_id, str) or not TOKEN.fullmatch(state_id) or any(batches.iterdir()):
+                    raise OSError("Inline Writer provisioning intent is no longer eligible")
+            else:
+                if any(os.path.lexists(path / _OWNER_FILE) for path in targets):
+                    raise OSError("Inline Writer target already assigned")
+                root.mkdir(mode=0o700)
+                batches.mkdir(mode=0o700)
+                state_id = uuid4().hex
+                prior = None
             settings = {
                 "version": 1 if quarantine is None else 2, "state_id": state_id,
                 "root_inode": inode(root.stat()), "batches_inode": inode(batches.stat()),
@@ -160,10 +179,20 @@ class Deployment:
             if quarantine is not None:
                 settings.update(quarantine=quarantine, quarantine_default=quarantine_default)
             deployment = cls(root, state_id, settings)
+            if prior is not None and prior != settings:
+                raise OSError("Inline Writer provisioning intent changed")
+            if os.path.lexists(final) and cls.open(root, state_id).settings != settings:
+                raise OSError("Inline Writer deployment changed")
+            markers = [(path / _OWNER_FILE, deployment.owner_record(binding))
+                       for path, binding in zip(targets, bindings, strict=True)]
+            if any(os.path.lexists(path) and read_record(path) != value for path, value in markers):
+                raise OSError("Inline Writer target already assigned")
             sync_directory(root.parent)
-            for path, binding in zip(targets, bindings, strict=True):
-                record(path / _OWNER_FILE, deployment.owner_record(binding))
-            record(root / "deployment.json", settings)
+            sync_directory(root)
+            record(intent, settings)
+            for path, value in markers:
+                record(path, value)
+            record(final, settings)
             return state_id
 
     @classmethod

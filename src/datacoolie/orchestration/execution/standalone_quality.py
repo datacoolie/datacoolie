@@ -13,7 +13,7 @@ from datacoolie.core.constants import ConnectionType, Format
 from datacoolie.core.exceptions import ConfigurationError
 from datacoolie.core.models.connection import Connection
 from datacoolie.engines.base import BaseEngine
-from datacoolie.metadata.documents.quality import ResolvedQualityAssessment
+from datacoolie.metadata.resolution.quality import ResolvedQualityAssessment
 from datacoolie.orchestration.execution._quality_paths import (
     check_quality_isolation as _check_isolation,
     local_quality_path as _local_path,
@@ -21,8 +21,7 @@ from datacoolie.orchestration.execution._quality_paths import (
 )
 from datacoolie.platforms.local_platform import LocalPlatform
 from datacoolie.quality.execution import evaluate_snapshot
-from datacoolie.quality.results import ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
-from datacoolie.quality.results._records import ReceiptRecord
+from datacoolie.quality.results import ReceiptRecord, ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
 from datacoolie.quality.results._wire import canonical_json, utc
 from datacoolie.quality.results.jsonl import JsonlResultSink
 from datacoolie.utils.time import utc_now

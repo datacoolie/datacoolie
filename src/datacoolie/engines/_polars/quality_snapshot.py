@@ -7,8 +7,6 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 import polars as pl
 from deltalake.exceptions import DeltaError, TableNotFoundError
@@ -16,6 +14,7 @@ from deltalake.exceptions import DeltaError, TableNotFoundError
 from datacoolie.core.exceptions import EngineError
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
 from datacoolie.engines.contracts.quality import QualityEvaluation, QualityMode
+from datacoolie.engines._polars.delta_files import active_delta_file
 from datacoolie.quality import EvaluationFacts
 
 
@@ -44,21 +43,6 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
             raise _error("SNAPSHOT_FILE_UNSUPPORTED")
         stream.read(1)
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
-def _active_file(root: Path, uri: str) -> Path:
-    if uri.startswith("file://"):
-        location = urlsplit(uri)
-        if location.netloc or location.query or location.fragment:
-            raise _error("SNAPSHOT_FILE_UNSUPPORTED")
-        uri = url2pathname(location.path)
-    path = Path(uri)
-    resolved = path.resolve()
-    if not path.is_absolute() or resolved != path or not resolved.is_relative_to(root):
-        raise _error("SNAPSHOT_FILE_OUTSIDE_TARGET")
-    if not stat.S_ISREG(resolved.stat().st_mode):
-        raise _error("SNAPSHOT_FILE_UNSUPPORTED")
-    return resolved
 
 
 class SnapshotEvaluator(Protocol):
@@ -103,7 +87,7 @@ def assess_snapshot(
         raise _error("SNAPSHOT_IDENTITY_UNAVAILABLE")
 
     try:
-        files = {_active_file(root, uri) for uri in table.file_uris()}
+        files = {active_delta_file(root, uri) for uri in table.file_uris()}
         fingerprints = {path: _file_identity(path) for path in files}
         candidate = pl.scan_delta(table)
         facts = evaluator(candidate, profile, policy, mode="standalone").facts

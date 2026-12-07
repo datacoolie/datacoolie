@@ -234,4 +234,6 @@ def evaluate_policy(
     incomplete = tuple(fact.outcome in _INCOMPLETE for fact in checks)
     complete = not any(incomplete)
     status = "COMPLETED" if complete else ("FAILED" if all(incomplete) else "PARTIAL")
+    if status == "FAILED":
+        overall = "UNDETERMINED"
     return EvaluationFacts(checks, tuple(groups), scope_rows, overall, status, complete)

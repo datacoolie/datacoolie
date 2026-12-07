@@ -25,6 +25,7 @@ from datacoolie.core.models.connection import Connection
 from datacoolie.core.models.dataflow import DataFlow
 from datacoolie.core.models.transform import SchemaHint
 from datacoolie.metadata.contracts.context import MetadataProviderStartupContext
+from datacoolie.metadata.contracts.quality import QualityMetadataProvider
 from datacoolie.utils.collections import ensure_list
 from datacoolie.logging.runtime.manager import get_logger
 from datacoolie.logging.configuration.constants import LogEvent
@@ -359,6 +360,14 @@ class BaseMetadataProvider(ABC):
         """Validate provider-owned watermark configuration without I/O."""
         with self._lifecycle_lock:
             self._ensure_open()
+
+    def quality_metadata_provider(self) -> QualityMetadataProvider | None:
+        """Return the optional Quality metadata capability when supported.
+
+        The default preserves existing provider plugins. A provider opts in
+        only when it can resolve the complete Quality selection contract.
+        """
+        return None
 
     def _initialize_metadata(self) -> None:
         """Prepare provider-local metadata state before the bulk load.

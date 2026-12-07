@@ -40,6 +40,8 @@ def _metadata(table, *, mode="off", checks=None, result_root=None):
         "name": "policy", "actions": {"standalone": {"action": "report"}},
         "aggregate": {"composition": {"all": ["required"]}}, "empty_selection": "reject",
     }
+    if checks and all(check.get("monitoring_only") for check in checks):
+        del policy["aggregate"]
     if mode != "off":
         policy["publication"] = {"mode": mode, "format": "jsonl", "destination_ref": "results"}
     document = {
@@ -210,6 +212,25 @@ def test_evaluator_only_engine_is_refused_before_standalone_snapshot(case, monke
     with _driver(metadata) as driver, pytest.raises(ConfigurationError) as rejected:
         driver.run_quality("audit", version=0)
     assert rejected.value.details["reason_code"] == "QUALITY_ENGINE_UNSUPPORTED"
+
+
+@pytest.mark.parametrize(("mode", "receipt_status"), [
+    ("off", "NOT_REQUESTED"), pytest.param("best_effort", "CONFIRMED", marks=LINUX),
+])
+def test_all_monitoring_checks_incomplete_returns_result_and_receipt(case, mode, receipt_status):
+    metadata = _metadata(case, mode=mode, checks=[
+        {"name": "monitor", "type": "not_null", "column": "removed", "monitoring_only": True},
+    ])
+    options = {"recovery_root": metadata.parent / "recovery"} if mode == "best_effort" else {}
+    with _driver(metadata) as driver:
+        outcome = driver.run_quality("audit", version=0, **options)
+    assert (outcome.evaluation_status, outcome.verdict) == ("FAILED", "UNDETERMINED")
+    assert outcome.technical_error_code == "QUALITY_EVALUATION_ERROR"
+    rows = project_reporting_rows(outcome.result)
+    check, = rows.checks
+    assert check["outcome"] == "ERROR"
+    assert check["reason_code"] == "COLUMN_MISSING"
+    assert outcome.receipt["status"] == receipt_status
 
 
 def test_monitoring_partial_preserves_policy_verdict_and_safe_log(case, monkeypatch):
