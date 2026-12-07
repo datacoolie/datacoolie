@@ -87,3 +87,18 @@ def test_quality_xlsx_rejects_invalid_schema_marker(rows, diagnostic):
     workbook.close()
     with pytest.raises(ProjectValidationError, match=diagnostic):
         decode_bytes(output.getvalue(), path="quality.xlsx")
+
+
+def test_legacy_xlsx_ignores_unrelated_metadata_sheet():
+    workbook = load_workbook(BytesIO(_workbook(
+        "connections", ["name", "connection_type", "format"], ["orders", "file", "parquet"],
+    )))
+    workbook.create_sheet("_metadata").append(["owner", "reporting"])
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+
+    result = decode_bytes(output.getvalue(), path="legacy.xlsx")
+    assert result == {
+        "connections": [{"name": "orders", "connection_type": "file", "format": "parquet"}],
+    }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import Any
 
 from datacoolie.core.exceptions import MetadataError
@@ -107,12 +108,30 @@ def read_quality_sheet(worksheet: Any, path: str) -> list[dict[str, Any]]:
     return resources
 
 
-def has_quality_column(worksheet: Any) -> bool:
-    cells = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
-    return any(isinstance(value, str) and value.strip() == "quality" for value in cells)
+def read_quality_bindings(
+    worksheet: Any, cached_worksheet: Any, path: str,
+) -> dict[int, dict[str, Any]] | None:
+    authored = next(worksheet.iter_rows(min_row=1, max_row=1), ())
+    cached = next(cached_worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+    cached_labels = {
+        index for index, value in enumerate(cached, 1) if isinstance(value, str) and value.strip()
+    }
+    ambiguous_columns = [
+        index for index, cell in enumerate(authored, 1)
+        if cell.data_type == "f" and index not in cached_labels
+    ]
+    # A populated column without a cached label could hide the binding even
+    # when the Quality resources are authored in a different document.
+    if ambiguous_columns:
+        for row in worksheet.iter_rows(min_row=2, values_only=True):
+            for index in ambiguous_columns:
+                if index <= len(row) and row[index - 1] is not None:
+                    raise _error(_location(path, "dataflows", 1, index),
+                                 "formulas are unsupported in populated columns without a cached header")
 
-
-def read_quality_bindings(worksheet: Any, path: str) -> dict[int, dict[str, Any]]:
+    labels = chain(cached, (cell.value for cell in authored))
+    if not any(isinstance(value, str) and value.strip() == "quality" for value in labels):
+        return None
     column = _headers(worksheet, path).get("quality")
     if column is None:
         # A formula-backed header is not an authored Quality column.
@@ -123,6 +142,12 @@ def read_quality_bindings(worksheet: Any, path: str) -> dict[int, dict[str, Any]
             location = _location(path, "dataflows", row, "quality")
             bindings[row] = _read_value(cell, dict, location)
     return bindings
+
+
+def has_schema_marker(worksheet: Any) -> bool:
+    return any(key == "$schema" for (key,) in worksheet.iter_rows(
+        min_row=2, max_col=1, values_only=True,
+    ))
 
 
 def read_schema_marker(worksheet: Any, path: str) -> str:

@@ -29,6 +29,29 @@ class PreparedDataFlow:
     execution: DataFlow
 
 
+def _validate_operation(dataflow: DataFlow, operation_type: str) -> None:
+    if operation_type not in {
+        ExecutionType.ETL.value,
+        ExecutionType.REPLAY.value,
+        ExecutionType.MAINTENANCE.value,
+    }:
+        raise ValueError(f"Unsupported preparation operation: {operation_type!r}")
+    if (
+        operation_type in {ExecutionType.ETL.value, ExecutionType.REPLAY.value}
+        and dataflow.quality is not None
+        and dataflow.quality.enabled
+    ):
+        message = (
+            "Enabled Quality is not supported for standard ETL. Use supervised Inline."
+            if operation_type == ExecutionType.ETL.value
+            else "Enabled Quality is not supported for replay"
+        )
+        raise ConfigurationError(
+            message,
+            details={"field": "quality.enabled", "operation_type": operation_type},
+        )
+
+
 def prepare_execution_dataflow(
     dataflow: DataFlow,
     *,
@@ -46,22 +69,7 @@ def prepare_execution_dataflow(
     """
 
     started = time.perf_counter()
-    if operation_type not in {
-        ExecutionType.ETL.value,
-        ExecutionType.REPLAY.value,
-        ExecutionType.MAINTENANCE.value,
-    }:
-        raise ValueError(f"Unsupported preparation operation: {operation_type!r}")
-
-    if (
-        operation_type in {ExecutionType.ETL.value, ExecutionType.REPLAY.value}
-        and dataflow.quality is not None
-        and dataflow.quality.enabled
-    ):
-        raise ConfigurationError(
-            "Enabled Quality is not supported for execution yet",
-            details={"field": "quality.enabled", "operation_type": operation_type},
-        )
+    _validate_operation(dataflow, operation_type)
 
     metadata: DataFlow = dataflow.model_copy(deep=True)
     execution: DataFlow = metadata.model_copy(deep=True)
@@ -99,12 +107,7 @@ def validate_preparation(
     operation_type: str = ExecutionType.ETL.value,
 ) -> None:
     """Validate operation-specific file preparation without hydrating secrets."""
-    if operation_type not in {
-        ExecutionType.ETL.value,
-        ExecutionType.REPLAY.value,
-        ExecutionType.MAINTENANCE.value,
-    }:
-        raise ValueError(f"Unsupported preparation operation: {operation_type!r}")
+    _validate_operation(dataflow, operation_type)
     if operation_type != ExecutionType.MAINTENANCE.value and dataflow.source and dataflow.source.query:
         resolve_query(
             dataflow.source.query,

@@ -137,6 +137,9 @@ column of a Quality sheet, use a JSON string such as `"sales"`, `null` for
 explicit null, or a blank cell to omit the field. A header-only Quality
 sheet represents `[]`. Omit the sheet to leave the section absent.
 Use literal cells for all Quality fields and keep each JSON value in one cell.
+Use a literal `quality` column header on `dataflows` sheets. A populated
+column with a formula header and no cached label produces a validation error.
+
 The overall verdict uses all configured groups. Existing `overall` cells with
 `{"require_all_configured_groups":true}` are accepted for compatibility.
 

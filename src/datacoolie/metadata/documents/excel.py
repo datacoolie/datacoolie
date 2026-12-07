@@ -23,7 +23,7 @@ from datacoolie.utils.collections import ensure_list
 from .excel_quality import (
     METADATA_SHEET,
     QUALITY_FIELDS,
-    has_quality_column,
+    has_schema_marker,
     read_quality_bindings,
     read_quality_sheet,
     read_schema_marker,
@@ -203,8 +203,8 @@ def parse_excel(
 
         sections: Dict[str, Any] = {}
         bindings = None
-        has_binding = "dataflows" in sheets and has_quality_column(workbook["dataflows"])
-        if has_binding or sheets.intersection({METADATA_SHEET, *QUALITY_FIELDS}):
+        quality_sheets = sheets.intersection(QUALITY_FIELDS)
+        if quality_sheets or sheets.intersection({"dataflows", METADATA_SHEET}):
             # Read the authored cells to reject formulas even when they have no
             # cached value. Legacy fields still use the original cached view.
             literal = load(data_only=False)
@@ -212,10 +212,12 @@ def parse_excel(
             for sheet in QUALITY_FIELDS:
                 if sheet in sheets:
                     sections[sheet] = read_quality_sheet(literal[sheet], display_path)
+            if "dataflows" in sheets:
+                bindings = read_quality_bindings(literal["dataflows"], workbook["dataflows"], display_path)
             if METADATA_SHEET in sheets:
-                sections["$schema"] = read_schema_marker(literal[METADATA_SHEET], display_path)
-            if has_binding:
-                bindings = read_quality_bindings(literal["dataflows"], display_path)
+                marker = literal[METADATA_SHEET]
+                if quality_sheets or bindings is not None or has_schema_marker(marker):
+                    sections["$schema"] = read_schema_marker(marker, display_path)
 
         if "connections" in sheets:
             sections["connections"] = parse_excel_connections(
