@@ -2,14 +2,20 @@
   "index_version": 1,
   "schema_kind": "metadata",
   "latest": {
-    "version": "0.2.0",
+    "version": "0.3.0",
     "path": "latest/metadata.schema.json",
     "url": "https://datacoolie.github.io/datacoolie/schema/latest/metadata.schema.json",
-    "source_path": "0.2.0/metadata.schema.json",
-    "source_url": "https://datacoolie.github.io/datacoolie/schema/0.2.0/metadata.schema.json",
-    "sha256": "0cdb72f07ccf57481de1bc35639e5e1a86a7d0aaab23b5d79560cd07af7d0631"
+    "source_path": "0.3.0/metadata.schema.json",
+    "source_url": "https://datacoolie.github.io/datacoolie/schema/0.3.0/metadata.schema.json",
+    "sha256": "be920dda56a5f7bc89158ba56ead9f8e5553a0962557dc89290a1b72ad6d7570"
   },
   "schemas": [
+    {
+      "version": "0.3.0",
+      "path": "0.3.0/metadata.schema.json",
+      "url": "https://datacoolie.github.io/datacoolie/schema/0.3.0/metadata.schema.json",
+      "sha256": "be920dda56a5f7bc89158ba56ead9f8e5553a0962557dc89290a1b72ad6d7570"
+    },
     {
       "version": "0.2.0",
       "path": "0.2.0/metadata.schema.json",

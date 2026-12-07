@@ -5776,9 +5776,11 @@ directory and is not a <code>components</code> entry.</p>
 not overlap one another, and must not start with <code>.builds</code>, <code>.runtime</code>,
 <code>.releases</code>, or <code>runners</code> (these are reserved for generated/runtime state and
 project tooling). Metadata files may be named freely, including
-shards in nested folders, as long as their contents use the section wrappers
+shards in nested folders, as long as their contents use section wrappers such as
 <code>{"connections": [...]}</code>, <code>{"dataflows": [...]}</code>, or
-<code>{"schema_hints": [...]}</code>. <code>metadata/environments/&lt;env&gt;.json</code> is reserved for
+<code>{"schema_hints": [...]}</code>. Quality metadata uses the
+<a href="../../metadata/#author-quality-metadata">schema 0.3.0 sections</a>.
+<code>metadata/environments/&lt;env&gt;.json</code> is reserved for
 the environment overlay and is not loaded as common metadata.</p>
 <p><code>dc init</code> declares <code>metadata</code>, <code>sql</code>, and <code>functions</code> with these defaults and
 creates empty roots. A hand-written configuration may omit SQL or functions.</p>
@@ -5818,7 +5820,13 @@ reference relative to the artifact root (for example
   additions below <code>_generated/</code>.</li>
 </ul>
 <p>Supported formats are JSON, YAML, and XLSX. YAML output requires the <code>cli</code>
-extra; XLSX output requires <code>datacoolie[metadata-excel]</code>.</p>
+extra; XLSX output requires <code>datacoolie[metadata-excel]</code>.
+Quality metadata can round-trip through XLSX with DataCoolie 0.3.0. Builds
+keep <code>dataflows[].quality</code> and the three Quality sections through the
+<a href="../../providers/file/#quality-workbooks">workbook layout</a>. For an unrepresentable
+projection, <code>dc metadata convert</code> and <code>dc build</code> report an error before
+replacing the output or publishing the build. Keep project-owned <code>extensions</code>
+in a JSON or YAML shard.</p>
 <h3 id="environment-overlays">Environment overlays<a class="headerlink" href="#environment-overlays" title="Permanent link">&para;</a></h3>
 <p>An environment overlay is optional and lives at
 <code>&lt;configured metadata root&gt;/environments/&lt;env&gt;.json</code>. It is loaded after the
@@ -5836,13 +5844,19 @@ nested inside an entry use ordinary replacement semantics, except schema-hint
 groups and dataflow-local <code>transform.schema_hints</code>, which merge by
 <code>column_name</code>. Duplicate identities are errors.</p>
 <p>Patches run before section entries are merged. Each patch has exactly
-<code>match: {type, where}</code> and a non-empty <code>patch</code>; <code>type</code> is one of
-<code>connections</code>, <code>dataflows</code>, or <code>schema_hints</code>. <code>where</code> uses nested equality
+<code>match: {type, where}</code> and a non-empty <code>patch</code>. The type can be
+<code>connections</code>, <code>dataflows</code>, or <code>schema_hints</code>. Projects using metadata schema
+<code>0.3.0</code> can also target <code>quality_profiles</code>, <code>quality_policies</code>, and
+<code>quality_assessments</code>. <code>where</code> uses nested equality
 with AND semantics and must not contain arrays or empty objects. Matching is
 against a canonical pre-patch snapshot for each patch, patches are applied in
 file order, and zero matches fail validation. Identity fields cannot be
 changed, including <code>workspace_id</code>, and there is no deletion operator. A name
 selector matching multiple connections/dataflows fails; supply workspace and ID.</p>
+<p>Quality resources match by exact name and workspace. An override replaces
+each supplied array in full, including checks and composition children.
+To change a flow's quarantine destination, supply the complete new binding.
+Use compatible schema markers in common metadata and its environment overlay.</p>
 <p>For example, a common connection can keep its identity while changing only a
 production database, and a dataflow can replace one nested filter:</p>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span>
@@ -6051,9 +6065,11 @@ the Driver.</p>
 <p>Use <code>dc build --dry-run --format json</code> to inspect the exact local decisions
 before writing anything. The response includes the resolved metadata layout
 and format, component mappings for every environment, SQL/function/runner
-source counts, and effective function packaging. It also marks serialization,
-packaging, artifact verification, and publication as <code>not_performed</code>; no
-<code>.builds</code> directory, lock, staging tree, or package is created.</p>
+source counts, and effective function packaging. A Quality XLSX projection
+is serialized and checked in memory, with
+<code>data.plan.components.metadata.quality_excel_round_trip_preflight</code> set to
+<code>true</code>. The response marks skipped assembly, packaging, verification, and
+publication steps as <code>not_performed</code>. Dry-run creates no build output.</p>
 
 
 

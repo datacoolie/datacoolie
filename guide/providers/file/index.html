@@ -2576,6 +2576,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Minimal Excel">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#quality-workbooks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quality workbooks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2611,6 +2628,17 @@
     <span class="md-ellipsis">
       
         Loading a deployed artifact folder
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#override-quality-sections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Override Quality sections
       
     </span>
   </a>
@@ -5587,6 +5615,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Minimal Excel">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#quality-workbooks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quality workbooks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -5622,6 +5667,17 @@
     <span class="md-ellipsis">
       
         Loading a deployed artifact folder
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#override-quality-sections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Override Quality sections
       
     </span>
   </a>
@@ -5826,6 +5882,45 @@ you need easier spreadsheet editing:</p>
 </ul>
 <p>Flat values are merged into the <code>transform</code> object. JSON cells must contain
 valid JSON; list cells accept a JSON array or a comma-separated string.</p>
+<h3 id="quality-workbooks">Quality workbooks<a class="headerlink" href="#quality-workbooks" title="Permanent link">&para;</a></h3>
+<p>Open Quality workbooks with DataCoolie 0.3.0 or later. A workbook can include
+only Quality sheets or include the usual <code>connections</code>, <code>dataflows</code>, and
+<code>schema_hints</code> sheets alongside them. Use one row per Quality resource.</p>
+<table>
+<thead>
+<tr>
+<th>Sheet</th>
+<th>Columns containing JSON text</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>quality_profiles</code></td>
+<td><code>checks</code></td>
+</tr>
+<tr>
+<td><code>quality_policies</code></td>
+<td><code>row_groups</code>, <code>aggregate</code>, <code>overall</code>, <code>actions</code>, <code>publication</code></td>
+</tr>
+<tr>
+<td><code>quality_assessments</code></td>
+<td><code>target</code>, <code>selection</code></td>
+</tr>
+<tr>
+<td><code>dataflows</code></td>
+<td><code>quality</code>, for example <code>{"enabled":false}</code></td>
+</tr>
+</tbody>
+</table>
+<p>Use text cells for Quality names and references. In the <code>workspace_id</code>
+column of a Quality sheet, use a JSON string such as <code>"sales"</code>, <code>null</code> for
+explicit null, or a blank cell to omit the field. A header-only Quality
+sheet represents <code>[]</code>. Omit the sheet to leave the section absent.
+Use literal cells for all Quality fields and keep each JSON value in one cell.</p>
+<p>To pin the metadata schema, use a sheet named <code>_metadata</code> with headers
+<code>key</code> and <code>value</code> and one row containing <code>$schema</code> and the versioned schema
+URL. Older readers can ignore the new sheets, so use a compatible reader
+for the selected workbook or artifact.</p>
 <h2 id="loading-one-file">Loading one file<a class="headerlink" href="#loading-one-file" title="Permanent link">&para;</a></h2>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">datacoolie.metadata.file_provider</span><span class="w"> </span><span class="kn">import</span> <span class="n">FileProvider</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">datacoolie.platforms.local_platform</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalPlatform</span>
@@ -5934,6 +6029,23 @@ Driver construction before metadata is loaded. Database/API providers reject
 the explicit file path rather than ignoring it.</p>
 <p><code>connections_path</code> and <code>schema_hints_path</code> remain explicit section overrides;
 they replace the discovered section rather than being appended twice.</p>
+<h2 id="override-quality-sections">Override Quality sections<a class="headerlink" href="#override-quality-sections" title="Permanent link">&para;</a></h2>
+<p>Use <code>quality_path</code> when a separate file or directory supplies replacements
+for <code>quality_profiles</code>, <code>quality_policies</code>, or <code>quality_assessments</code>.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">provider</span> <span class="o">=</span> <span class="n">FileProvider</span><span class="p">(</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>    <span class="n">metadata_base_path</span><span class="o">=</span><span class="s2">&quot;metadata&quot;</span><span class="p">,</span>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>    <span class="n">quality_path</span><span class="o">=</span><span class="s2">&quot;overrides/quality&quot;</span><span class="p">,</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>    <span class="n">platform</span><span class="o">=</span><span class="n">platform</span><span class="p">,</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="p">)</span>
+</span></code></pre></div>
+<p>A directory supplies JSON, YAML, and XLSX shards recursively. An XLSX override
+contains only Quality sections and may include <code>_metadata</code>. FileProvider
+combines the shards, then replaces each Quality section present in the override. An
+omitted section keeps its original entries and an explicit empty list clears
+the section. FileProvider resolves references from the combined metadata.
+Keep inline bindings in <code>dataflows[].quality</code>. Files selected by
+<code>quality_path</code> are loaded only as overrides, including paths under the main
+metadata directory.</p>
 <h2 id="choose-a-file-format">Choose a file format<a class="headerlink" href="#choose-a-file-format" title="Permanent link">&para;</a></h2>
 <p>The JSON, YAML, and Excel examples above express the same two connections and
 one dataflow. Save the form you use as <code>metadata/orders.json</code>,
