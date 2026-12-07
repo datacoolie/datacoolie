@@ -115,13 +115,18 @@ Validate the selected build through the CLI, then pass its prepared metadata
 directory to FileProvider. See [Quality overrides](../providers/file.md#override-quality-sections)
 for explicit section replacement.
 
-- **Inline** evaluates the DataFrame that reaches the destination, which can
-  be an incremental batch. Use the supervised Polars C2 runner on Linux/ext4
-  with a pre-existing local Delta append target and fixed schema. The stage
-  is bounded to 100,000 rows and 128 MiB. The runner supports `observe`,
-  `block`, `reject_rows`, and `quarantine`, with publication `off` or
-  `best_effort`. Quarantine uses a separate pre-existing Delta target.
-  Set an owner, access permissions, and retention before routing live data.
+- **Inline** evaluates the transformed batch before writing. In `0.3.0`,
+  the supervised Polars C2 runner on Linux/ext4 reads a local Delta snapshot
+  pinned by `source.configure.read_options.version` and appends to a
+  pre-existing local Delta target with fixed schema. Set `mergeSchema: false`
+  in `destination.configure.write_options`. For incremental input, prepare
+  the batch upstream in its own Delta snapshot. The runner rejects
+  Source reads that use watermark state and destinations that replace rows
+  by watermark. The stage is bounded to 100,000 rows and 128 MiB. The runner
+  supports `observe`, `block`, `reject_rows`, and `quarantine`, with
+  publication `off` or `best_effort`. Quarantine uses a separate pre-existing
+  Delta target. Set an owner, access permissions, and retention before routing
+  live data.
 - **Standalone** evaluates the complete snapshot at the local Delta version
   passed to `DataCoolieDriver.run_quality()` on Polars. The business target
   is read-only. JSONL result publication supports `off` and `best_effort`.
