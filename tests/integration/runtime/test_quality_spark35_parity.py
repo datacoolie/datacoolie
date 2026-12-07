@@ -10,11 +10,14 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 from math import isfinite
+from types import SimpleNamespace
 
 import pytest
 
 from datacoolie.core.exceptions import ConfigurationError, EngineError
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
+from datacoolie.engines import BaseEngine
+from datacoolie.engines.contracts.quality import QualityCapability, QualityEvaluation
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.spark, pytest.mark.runtime_qualification]
@@ -89,7 +92,7 @@ def _group(name, composition, **options):
 def _definition(checks, *, groups=(), aggregate=None, **options):
     profile = QualityProfile(name="profile", checks=checks)
     policy = QualityPolicy(
-        name="policy", actions={"standalone": {"action": "report"}},
+        name="policy", actions={"inline": {"action": "observe"}, "standalone": {"action": "report"}},
         row_groups=list(groups), **options,
         **({"aggregate": {"composition": aggregate}} if aggregate is not None else {}),
     )
@@ -114,7 +117,30 @@ def _logical_facts(facts):
     ))
 
 
-def _evaluate_pair(frames, definition, **options):
+@pytest.fixture(scope="module")
+def quality_engines(spark35) -> tuple[BaseEngine, BaseEngine]:
+    from datacoolie.engines import PolarsEngine, SparkEngine
+
+    return PolarsEngine(), SparkEngine(spark_session=spark35)
+
+
+@pytest.fixture(params=["inline", "standalone"])
+def quality_mode(request):
+    return request.param
+
+
+def _evaluate_pair(quality_engines, frames, definition, mode):
+    polars, spark = (
+        engine.evaluate_quality(frame, *definition, mode=mode)
+        for engine, frame in zip(quality_engines, frames, strict=True)
+    )
+    assert all(isinstance(result, QualityEvaluation) for result in (polars, spark))
+    assert polars.routing_evidence is None and spark.routing_evidence is None
+    assert _logical_facts(spark.facts) == _logical_facts(polars.facts)
+    return polars, spark
+
+
+def _evaluate_native_pair(frames, definition, **options):
     from datacoolie.engines._polars.quality import evaluate_quality as polars_evaluate
     from datacoolie.engines._spark.quality import evaluate_quality as spark_evaluate
 
@@ -124,7 +150,22 @@ def _evaluate_pair(frames, definition, **options):
     return polars, spark
 
 
-def test_six_families_census_and_masks_match_independent_oracle(spark35):
+def test_facades_advertise_evaluation_with_spark35_only_qualified_for_facts(quality_engines):
+    polars, spark = quality_engines
+    assert QualityCapability.EVALUATION in polars.quality_capabilities()
+    assert spark.quality_capabilities() == frozenset({QualityCapability.EVALUATION})
+
+
+def test_spark_facade_refuses_unqualified_session_before_candidate_access(quality_engines, monkeypatch):
+    _, spark = quality_engines
+    monkeypatch.setattr(spark, "_spark", SimpleNamespace(version="4.1.0"))
+    assert not spark.quality_capabilities()
+    with pytest.raises(EngineError) as rejected:
+        spark.evaluate_quality(None, None, None, mode="inline")
+    assert rejected.value.details == {"reason_code": "QUALITY_ENGINE_UNSUPPORTED", "capability": "evaluation"}
+
+
+def _six_families_fixture(spark35):
     import polars as pl
     from pyspark.sql import types as st
 
@@ -180,8 +221,6 @@ def test_six_families_census_and_masks_match_independent_oracle(spark35):
         aggregate={"all": ["has_amount", "amount_type", "instant", "wall", "small_type", "exact_scope"]},
     )
     frames = _frames(spark35, rows, fields)
-    polars, spark = _evaluate_pair(frames, definition)
-
     expected = {
         key: (
             amount == Decimal("10.25") or (
@@ -193,15 +232,26 @@ def test_six_families_census_and_masks_match_independent_oracle(spark35):
         )
         for key, small, amount, code, score, day, flag, _, _ in rows
     }
+    return frames, definition, expected
+
+
+def test_six_families_native_masks_match_independent_oracle(spark35):
+    frames, definition, expected = _six_families_fixture(spark35)
+    polars, spark = _evaluate_native_pair(frames, definition)
     spark_masks = frames[1].select(
         "fixture_id", *(mask.alias(name) for name, mask in spark.group_pass_masks)
     ).collect()
     assert {row[0]: tuple(row[1:]) for row in spark_masks} == expected
-    assert dict(zip((row[0] for row in rows), polars.group_pass_masks.collect().iter_rows())) == expected
+    assert dict(zip(expected, polars.group_pass_masks.collect().iter_rows(), strict=True)) == expected
+
+
+def test_six_families_facade_facts_match_independent_oracle(spark35, quality_engines, quality_mode):
+    frames, definition, expected = _six_families_fixture(spark35)
+    _, spark = _evaluate_pair(quality_engines, frames, definition, quality_mode)
     for index, group in enumerate(spark.facts.groups[:4]):
         invalid_rows = sum(not masks[index] for masks in expected.values())
         assert group.census.invalid_rows == invalid_rows
-        assert group.census.invalid_row_rate == Fraction(invalid_rows, len(rows))
+        assert group.census.invalid_row_rate == Fraction(invalid_rows, len(expected))
     assert [group.verdict for group in spark.facts.groups] == ["PASS", "FAIL", "FAIL", "FAIL", "PASS"]
     by_name = {check.name: check for check in spark.facts.checks}
     assert by_name["exact_scope"].observed_count == 7
@@ -211,11 +261,11 @@ def test_six_families_census_and_masks_match_independent_oracle(spark35):
     assert spark.facts.evaluation_complete
 
 
-def test_schema_only_no_row_actions_and_spark_rejects_ambiguous_schema(spark35, monkeypatch):
+def test_schema_only_no_row_actions_and_spark_rejects_ambiguous_schema(
+    spark35, quality_engines, quality_mode, monkeypatch,
+):
     import polars as pl
     from pyspark.sql import DataFrame, functions as sf, types as st
-
-    from datacoolie.engines._spark.quality import evaluate_quality
 
     def no_row_action(*args, **kwargs):
         pytest.fail("Schema-only evaluation or rejection attempted a row action")
@@ -246,10 +296,9 @@ def test_schema_only_no_row_actions_and_spark_rejects_ambiguous_schema(spark35, 
         spark35, [(1, 2, 3, 4, 0.5, False, "x", b"x", date(2026, 1, 1))],
         [(name, polars_dtype, spark_dtype) for name, polars_dtype, spark_dtype, _ in portable_types],
     )
-    _, spark = _evaluate_pair(pair, definition)
+    _, spark = _evaluate_pair(quality_engines, pair, definition, quality_mode)
     assert [check.outcome for check in spark.facts.checks] == ["PASS"] * len(portable_types) + ["FAIL", "FAIL"]
     assert spark.facts.scope_rows is None
-    assert not spark.group_pass_masks
     duplicate = pair[1].select(sf.col("a"), sf.col("A").alias("a"))
     case_insensitive = spark35.newSession()
     case_insensitive.conf.set("spark.sql.caseSensitive", "false")
@@ -259,7 +308,7 @@ def test_schema_only_no_row_actions_and_spark_rejects_ambiguous_schema(spark35, 
         (case_insensitive_frame, "UNSUPPORTED_SPARK_CANDIDATE"),
     ):
         with pytest.raises(ConfigurationError) as rejected:
-            evaluate_quality(frame, *definition, mode="standalone")
+            quality_engines[1].evaluate_quality(frame, *definition, mode=quality_mode)
         assert rejected.value.details["reason_code"] == reason
     assert spark35.conf.get("spark.sql.caseSensitive") == "true"
     assert case_insensitive.conf.get("spark.sql.caseSensitive") == "false"
@@ -272,11 +321,14 @@ def test_schema_only_no_row_actions_and_spark_rejects_ambiguous_schema(spark35, 
     ("reject", 0, "FAIL", "FAIL"),
     ("undetermined", 0, "UNDETERMINED", "UNDETERMINED"),
 ])
-def test_confirmed_empty_census_and_independent_count(spark35, empty, count_min, group_verdict, overall):
+def test_confirmed_empty_census_and_independent_count(
+    spark35, quality_engines, quality_mode, empty, count_min, group_verdict, overall,
+):
     import polars as pl
     from pyspark.sql import types as st
 
     _, spark = _evaluate_pair(
+        quality_engines,
         _frames(spark35, [], [("x", pl.Date, st.DateType())]),
         _definition(
             [_check("x", "accepted_values", "x", values=["2024-02-29"]),
@@ -284,6 +336,7 @@ def test_confirmed_empty_census_and_independent_count(spark35, empty, count_min,
             groups=[_group("core", {"all": ["x"]})],
             aggregate={"all": ["count"]}, empty_selection=empty,
         ),
+        quality_mode,
     )
     group = spark.facts.groups[0]
     assert group.verdict == group_verdict
@@ -293,21 +346,38 @@ def test_confirmed_empty_census_and_independent_count(spark35, empty, count_min,
     assert spark.facts.overall_verdict == overall
 
 
+def test_all_monitoring_checks_incomplete_has_one_verdict(spark35, quality_engines, quality_mode):
+    import polars as pl
+    from pyspark.sql import types as st
+
+    polars, _ = _evaluate_pair(
+        quality_engines,
+        _frames(spark35, [(1,)], [("x", pl.Int64, st.LongType())]),
+        _definition([_check("monitor", "not_null", "removed", monitoring_only=True)]),
+        quality_mode,
+    )
+    assert (polars.facts.evaluation_status, polars.facts.overall_verdict) == ("FAILED", "UNDETERMINED")
+    check, = polars.facts.checks
+    assert (check.outcome, check.reason_code) == ("ERROR", "COLUMN_MISSING")
+
+
 @pytest.mark.parametrize(("rate", "outcome"), [
     (Decimal("0.5"), "PASS"),
     (Decimal("0.4999999999999999999999999999999999999"), "FAIL"),
 ])
-def test_tolerance_is_exact_at_the_inclusive_boundary(spark35, rate, outcome):
+def test_tolerance_is_exact_at_the_inclusive_boundary(spark35, quality_engines, quality_mode, rate, outcome):
     import polars as pl
     from pyspark.sql import types as st
 
     _, spark = _evaluate_pair(
+        quality_engines,
         _frames(spark35, [(1,), (None,)], [("x", pl.Int64, st.LongType())]),
         _definition(
             [_check("x", "not_null", "x")],
             groups=[_group("core", {"all": ["x"]},
                            acceptance={"max_invalid_rows": 1, "max_invalid_row_rate": rate})],
         ),
+        quality_mode,
     )
     assert spark.facts.groups[0].census.invalid_row_rate == Fraction(1, 2)
     assert spark.facts.overall_verdict == outcome
@@ -316,7 +386,9 @@ def test_tolerance_is_exact_at_the_inclusive_boundary(spark35, rate, outcome):
 @pytest.mark.parametrize(("operator", "include_error", "overall"), [
     ("all", False, "FAIL"), ("any", False, "UNDETERMINED"), ("all", True, "UNDETERMINED"),
 ])
-def test_dependency_precedence_keeps_independent_results(spark35, operator, include_error, overall):
+def test_dependency_precedence_keeps_independent_results(
+    spark35, quality_engines, quality_mode, operator, include_error, overall,
+):
     import polars as pl
     from pyspark.sql import types as st
 
@@ -331,8 +403,10 @@ def test_dependency_precedence_keeps_independent_results(spark35, operator, incl
         checks.append(_check("implicit", "not_null", "absent"))
         tree = {"any": ["present", {"all": ["unusable", "implicit"]}]}
     _, spark = _evaluate_pair(
+        quality_engines,
         _frames(spark35, [("wrong type",)], [("x", pl.String, st.StringType())]),
         _definition(checks, groups=[_group("core", tree)], aggregate={operator: ["dtype", "count"]}),
+        quality_mode,
     )
     facts = {check.name: check for check in spark.facts.checks}
     assert facts["dtype"].outcome == "FAIL"
@@ -342,16 +416,12 @@ def test_dependency_precedence_keeps_independent_results(spark35, operator, incl
         assert facts["implicit"].outcome == "ERROR"
     assert spark.facts.groups[0].census.invalid_rows is None
     assert spark.facts.overall_verdict == overall
-    assert not spark.group_pass_masks
 
 
 @pytest.mark.parametrize("case", ["int8_overflow", "inexact_float", "inexact_decimal", "decimal_membership", "bad_date"])
-def test_unqualified_literals_reject_before_row_actions(spark35, monkeypatch, case):
+def test_unqualified_literals_reject_before_row_actions(spark35, quality_engines, quality_mode, monkeypatch, case):
     import polars as pl
     from pyspark.sql import DataFrame, types as st
-
-    from datacoolie.engines._polars.quality import evaluate_quality as polars_evaluate
-    from datacoolie.engines._spark.quality import evaluate_quality as spark_evaluate
 
     def no_row_action(*args, **kwargs):
         pytest.fail("Unsupported literal attempted a row action")
@@ -368,34 +438,31 @@ def test_unqualified_literals_reject_before_row_actions(spark35, monkeypatch, ca
         "bad_date": (pl.Date, st.DateType(), _check("x", "accepted_values", "x", values=["20240229"])),
     }[case]
     definition = _definition([check], groups=[_group("core", {"all": ["x"]})])
-    for evaluate, frame in zip(
-        (polars_evaluate, spark_evaluate), _frames(spark35, [], [("x", polars_dtype, spark_dtype)])
-    ):
+    for engine, frame in zip(quality_engines, _frames(spark35, [], [("x", polars_dtype, spark_dtype)]), strict=True):
         with pytest.raises(ConfigurationError) as rejected:
-            evaluate(frame, *definition, mode="standalone")
+            engine.evaluate_quality(frame, *definition, mode=quality_mode)
         assert rejected.value.details["reason_code"] == "UNSUPPORTED_LITERAL"
 
 
-def test_unsigned_expectation_is_polars_only(spark35):
+def test_unsigned_expectation_is_polars_only(spark35, quality_engines, quality_mode):
     import polars as pl
     from pyspark.sql import types as st
-
-    from datacoolie.engines._polars.quality import evaluate_quality as polars_evaluate
-    from datacoolie.engines._spark.quality import evaluate_quality as spark_evaluate
 
     definition = _definition(
         [_check("x", "logical_type", "x", expected_type="TINYINT UNSIGNED", type_system="mysql")],
         aggregate={"all": ["x"]},
     )
     frames = _frames(spark35, [(1,)], [("x", pl.UInt8, st.ShortType())])
-    assert polars_evaluate(frames[0], *definition, mode="standalone").facts.overall_verdict == "PASS"
+    assert quality_engines[0].evaluate_quality(frames[0], *definition, mode=quality_mode).facts.overall_verdict == "PASS"
     with pytest.raises(ConfigurationError) as rejected:
-        spark_evaluate(frames[1], *definition, mode="standalone")
+        quality_engines[1].evaluate_quality(frames[1], *definition, mode=quality_mode)
     assert rejected.value.details["reason_code"] == "UNSUPPORTED_LOGICAL_TYPE"
 
 
 @pytest.mark.parametrize("monitoring_only", [False, True])
-def test_native_predicate_faults_isolate_required_and_monitoring(spark35, monitoring_only, monkeypatch):
+def test_native_predicate_faults_isolate_required_and_monitoring(
+    spark35, quality_engines, quality_mode, monitoring_only, monkeypatch,
+):
     import polars as pl
     from pyspark.sql import functions as sf, types as st
 
@@ -424,13 +491,14 @@ def test_native_predicate_faults_isolate_required_and_monitoring(spark35, monito
         [("bad", pl.String, st.StringType()), ("safe", pl.Int64, st.LongType())],
     )
     _, spark = _evaluate_pair(
-        frames, _definition(
+        quality_engines, frames, _definition(
             [_check("bad", "not_null", "bad", monitoring_only=monitoring_only),
              _check("safe", "not_null", "safe", monitoring_only=not monitoring_only),
              _check("count", "row_count", min=1)],
             groups=[_group("core", {"all": ["safe" if monitoring_only else "bad"]})],
             aggregate={"all": ["count"]},
         ),
+        quality_mode,
     )
     facts = {fact.name: fact for fact in spark.facts.checks}
     assert facts["bad"].reason_code == "NATIVE_BATCH_ERROR"
@@ -453,7 +521,7 @@ def test_shared_row_limit_accepts_complete_scope_and_rejects_oversize(spark35):
         [_check("present", "not_null", "x")], groups=[_group("core", {"all": ["present"]})],
     )
     frames = _frames(spark35, [(1,), (2,), (3,)], [("x", pl.Int64, st.LongType())])
-    _, spark = _evaluate_pair(frames, definition, row_limit=3)
+    _, spark = _evaluate_native_pair(frames, definition, row_limit=3)
     assert spark.facts.scope_rows == 3
     for evaluate, frame in zip((polars_evaluate, spark_evaluate), frames):
         with pytest.raises(EngineError) as rejected:
@@ -463,28 +531,25 @@ def test_shared_row_limit_accepts_complete_scope_and_rejects_oversize(spark35):
         spark_evaluate(frames[1], *definition, mode="standalone", row_limit=MAX_CANDIDATE_ROWS + 1)
 
 
-def test_native_scope_failure_does_not_report_an_empty_candidate(spark35):
+def test_native_scope_failure_does_not_report_an_empty_candidate(spark35, quality_engines, quality_mode):
     import polars as pl
     from pyspark.sql import functions as sf, types as st
-
-    from datacoolie.engines._polars.quality import evaluate_quality as polars_evaluate
-    from datacoolie.engines._spark.quality import evaluate_quality as spark_evaluate
 
     polars, spark = _frames(spark35, [("invalid",)], [("x", pl.String, st.StringType())])
     definition = _definition(
         [_check("count", "row_count", max=0)], aggregate={"all": ["count"]},
     )
-    for evaluate, frame in (
-        (polars_evaluate, polars.filter(pl.col("x").cast(pl.Int8) >= 0)),
-        (spark_evaluate, spark.where(sf.col("x").cast(st.ByteType()) >= 0)),
-    ):
+    frames = polars.filter(pl.col("x").cast(pl.Int8) >= 0), spark.where(sf.col("x").cast(st.ByteType()) >= 0)
+    for engine, frame in zip(quality_engines, frames, strict=True):
         with pytest.raises(EngineError) as rejected:
-            evaluate(frame, *definition, mode="standalone")
+            engine.evaluate_quality(frame, *definition, mode=quality_mode)
         assert rejected.value.details == {"reason_code": "CANDIDATE_SCOPE_ERROR"}
 
 
 @pytest.mark.parametrize("rules", [2, 60])
-def test_parquet_scalar_batches_stay_bounded_with_physical_plan_evidence(spark35, rules, monkeypatch, tmp_path):
+def test_parquet_scalar_batches_stay_bounded_with_physical_plan_evidence(
+    spark35, quality_engines, quality_mode, rules, monkeypatch, tmp_path,
+):
     import polars as pl
     from pyspark.sql import DataFrame
 
@@ -515,9 +580,9 @@ def test_parquet_scalar_batches_stay_bounded_with_physical_plan_evidence(spark35
     context = spark35.sparkContext
     properties = ("spark.jobGroup.id", "spark.job.description", "spark.job.interruptOnCancel")
     previous = {name: context.getLocalProperty(name) for name in properties}
-    context.setJobGroup(f"quality-parity-{rules}", f"Quality parity {rules} rules")
+    context.setJobGroup(f"quality-parity-{quality_mode}-{rules}", f"Quality parity {quality_mode} {rules} rules")
     try:
-        _, spark = _evaluate_pair(frames, definition)
+        _, spark = _evaluate_pair(quality_engines, frames, definition, quality_mode)
     finally:
         for name, value in previous.items():
             context.setLocalProperty(name, value)

@@ -558,6 +558,33 @@ def test_runner_rejects_empty_metadata_path_inputs(monkeypatch) -> None:
         module.parse_args()
 
 
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--replay-chunk-interval", "days=1"),
+        ("--replay-save-watermark", None),
+        ("--replay-chunk-column", "id"),
+    ],
+)
+def test_standalone_quality_rejects_replay_only_options(monkeypatch, option, value) -> None:
+    module = _load_runner()
+    argv = [
+        "run.py",
+        "--engine", "polars",
+        "--metadata-source", "file",
+        "--metadata-path", "metadata.json",
+        "--quality-assessment", "audit",
+        "--quality-version", "0",
+        option,
+    ]
+    if value is not None:
+        argv.append(value)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit, match="2"):
+        module.parse_args()
+
+
 def test_dispatcher_rejects_empty_metadata_path_list() -> None:
     module = _load_dispatcher()
     with pytest.raises(ValueError, match="non-empty"):

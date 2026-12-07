@@ -11,11 +11,12 @@ import polars.selectors as cs
 from datacoolie.core.exceptions import ConfigurationError, EngineError
 from datacoolie.core.models.quality import QualityComposition, QualityPolicy, QualityProfile
 from datacoolie.engines.data_types import LogicalKind, ResolvedDataType, TimestampKind
-from datacoolie.quality._binding import RowCheck, bind_checks
-from datacoolie.quality._semantics import (
+from datacoolie.quality.semantics import (
     CheckFact,
     EvaluationFacts,
     RowCensus,
+    RowCheck,
+    bind_checks,
     count_fact,
     evaluate_policy,
     row_check_fact,

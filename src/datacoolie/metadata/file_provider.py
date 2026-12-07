@@ -120,6 +120,7 @@ from datacoolie.core.models.quality import QualityTarget
 from datacoolie.core.models.transform import SchemaHint
 from datacoolie.metadata.base import BaseMetadataProvider
 from datacoolie.metadata.contracts.context import MetadataProviderStartupContext
+from datacoolie.metadata.contracts.quality import QualityMetadataProvider
 from datacoolie.metadata.documents.parsers import (
     METADATA_SECTION_KEYS,
     QUALITY_SECTION_KEYS,
@@ -135,14 +136,15 @@ from datacoolie.metadata.documents.mapping import (
     build_dataflows,
     build_grouped_schema_hints,
 )
-from datacoolie.metadata.documents.quality import (
+from datacoolie.metadata.resolution.quality import (
+    QualityMetadata,
     ResolvedInlineQuality,
     ResolvedQualityAssessment,
     build_quality_metadata,
     select_inline_quality,
     select_quality_assessment,
-    validate_quality_schema_markers,
 )
+from datacoolie.metadata.documents.quality import validate_quality_schema_markers
 from datacoolie.metadata.resolution.schema_hints import (
     select_schema_hints,
 )
@@ -260,6 +262,7 @@ class FileProvider(BaseMetadataProvider):
         # Full (active + inactive) dataflow list; filtered variants are
         # derived on demand from this list.
         self._all_dataflows_cache: Optional[List[DataFlow]] = None
+        self._quality_metadata_cache = None
 
     @staticmethod
     def _normalise_config_paths(
@@ -486,6 +489,7 @@ class FileProvider(BaseMetadataProvider):
         self._metadata_origins.clear()
         self._all_connections_cache = None
         self._all_dataflows_cache = None
+        self._quality_metadata_cache = None
         if self._metadata_path_inferred and not self._metadata_base_path_explicit:
             self._metadata_base_path = None
             self._metadata_path_inferred = False
@@ -793,6 +797,7 @@ class FileProvider(BaseMetadataProvider):
         self._config_loaded = True
         self._all_connections_cache = None
         self._all_dataflows_cache = None
+        self._quality_metadata_cache = None
 
     @staticmethod
     def _schema_markers(document: Dict[str, Any]) -> list[Any]:
@@ -826,6 +831,7 @@ class FileProvider(BaseMetadataProvider):
             if self._cache is not None:
                 self._all_connections_cache = None
                 self._all_dataflows_cache = None
+                self._quality_metadata_cache = None
 
     def _build_connections(self, *, active_only: bool = True) -> List[Connection]:
         """Build connections from the immutable document snapshot.
@@ -966,15 +972,16 @@ class FileProvider(BaseMetadataProvider):
     # Abstract method implementations
     # ------------------------------------------------------------------
 
+    def quality_metadata_provider(self) -> QualityMetadataProvider:
+        """Expose the Quality selection capability for file-backed metadata."""
+        return self
+
     def get_quality_assessment(self, name: str, *, workspace_id: str | None = None) -> ResolvedQualityAssessment:
         """Resolve one detached Standalone assessment from the loaded document."""
         with self._lifecycle_lock:
             self.initialize()
             connections = self._build_connections(active_only=False)
-            quality = build_quality_metadata(
-                self._data, connections=connections, dataflows=self._build_dataflows(active_only=False),
-                origins=self._metadata_origins,
-            )
+            quality = self._build_quality_metadata()
             return deepcopy(select_quality_assessment(quality, connections, name, normalize_workspace_id(workspace_id)))
 
     def quality_protected_paths(self) -> tuple[str, ...]:
@@ -990,9 +997,7 @@ class FileProvider(BaseMetadataProvider):
             self.initialize()
             connections = self._build_connections(active_only=False)
             dataflows = self._build_dataflows(active_only=False)
-            quality = build_quality_metadata(
-                self._data, connections=connections, dataflows=dataflows, origins=self._metadata_origins,
-            )
+            quality = self._build_quality_metadata()
             return deepcopy(select_inline_quality(quality, connections, dataflows, dataflow_id,
                                                   quarantine_default=quarantine_default))
 
@@ -1012,16 +1017,23 @@ class FileProvider(BaseMetadataProvider):
         self._ensure_config_loaded()
         connections = self._build_connections(active_only=False)
         dataflows = self._build_dataflows(active_only=False)
-        build_quality_metadata(
-            self._data,
-            connections=connections,
-            dataflows=dataflows,
-            origins=self._metadata_origins,
+        self._quality_metadata_cache = build_quality_metadata(
+            self._data, connections=connections, dataflows=dataflows, origins=self._metadata_origins,
         )
 
         # Parse schema hints through the shared selector/validator.  This
         # keeps bulk cache population identical to direct cache-disabled reads.
         return connections, dataflows, self._build_grouped_schema_hints(connections)
+
+    def _build_quality_metadata(self) -> QualityMetadata:
+        if self._quality_metadata_cache is None:
+            self._quality_metadata_cache = build_quality_metadata(
+                self._data,
+                connections=self._build_connections(active_only=False),
+                dataflows=self._build_dataflows(active_only=False),
+                origins=self._metadata_origins,
+            )
+        return self._quality_metadata_cache
 
     def _build_grouped_schema_hints(
         self,
@@ -1119,3 +1131,4 @@ class FileProvider(BaseMetadataProvider):
         self._metadata_origins.clear()
         self._all_connections_cache = None
         self._all_dataflows_cache = None
+        self._quality_metadata_cache = None

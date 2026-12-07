@@ -1,16 +1,13 @@
-"""Direct local JSONL sink and execution-scoped publisher for Quality Results."""
+"""Direct local JSONL sink for Quality Results."""
 
 from __future__ import annotations
 
 import json
-import math
 import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
-from time import monotonic
 from typing import Callable, Literal
 from uuid import uuid4
 
@@ -18,13 +15,11 @@ from datacoolie.core.constants import ConnectionType, Format
 from datacoolie.core.exceptions import ConfigurationError
 from datacoolie.core.models.connection import Connection
 from datacoolie.quality.results._build import ResultBundle
-from datacoolie.quality.results._jsonl_local import PartConflict, put_immutable, read_bytes, sync_entry_tree
+from datacoolie.platforms.local_durable_io import PartConflict, put_immutable, read_bytes, sync_entry_tree
 from datacoolie.quality.results._jsonl_part import (
     MAX_MANIFEST_BYTES,
-    MAX_PART_BUNDLES,
     MAX_PART_BYTES,
     ResultPart,
-    bundle_rows,
     freeze_part,
     manifest_path,
     read_part,
@@ -44,6 +39,22 @@ _STATE_NAME = re.compile(r"([0-9a-f]{32})\.part")
 class PartDelivery:
     part_id: str | None
     receipts: tuple[ReceiptRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedResultRef:
+    part_id: str
+    envelope_digest: str
+    publication_id: str
+    payload_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedManagedResult:
+    """Authorization projection resolved from a verified business final."""
+
+    reference: ManagedResultRef
+    expected_run: dict[str, str] | None = None
 
 
 def _root(path: Path) -> Path:
@@ -141,32 +152,37 @@ class JsonlResultSink:
             return _failed(part, "FAILED", "PART_STATE_WRITE")
         return None
 
-    def _prepare_managed(
+    def prepare_managed(
         self, bundle: ResultBundle, started_at: datetime, part_id: str,
-    ) -> str | PartDelivery:
+    ) -> ManagedResultRef | PartDelivery:
         """Stage bytes for an Inline business final, invisible to ordinary retry."""
         part = self._part((bundle,), started_at, part_id)
         envelope = _encode_state(self.root, part)
         failure = self._store(part, self.recovery_root / f"{part_id}.managed", envelope)
-        return failure if failure is not None else digest(envelope)
+        return failure if failure is not None else ManagedResultRef(
+            part_id, digest(envelope), bundle.publication_id, bundle.payload_digest,
+        )
 
-    def _deliver_managed(
-        self, part_id: str, envelope_digest: str, publication_id: str, payload_digest: str,
-        *, expected_run: dict[str, str] | None = None,
+    def deliver_managed(
+        self, *, resolve_verified_final: Callable[[], VerifiedManagedResult],
     ) -> PartDelivery:
         """Verify the finalized Inline reference before any result-root write."""
         _native_linux()
+        authorization = resolve_verified_final()
+        require(isinstance(authorization, VerifiedManagedResult), "PART_FINAL_REQUIRED")
+        reference = authorization.reference
+        part_id = reference.part_id
         manifest_path(part_id)
         state_path = self.recovery_root / f"{part_id}.managed"
         envelope = read_bytes(state_path, _STATE_BYTES)
-        require(digest(envelope) == envelope_digest, "PART_STATE_MISMATCH")
+        require(digest(envelope) == reference.envelope_digest, "PART_STATE_MISMATCH")
         root, part = _decode_state(part_id, envelope, self.recovery_root)
         require(root == self.root and tuple(
             (bundle.publication_id, bundle.payload_digest) for bundle in part.bundles
-        ) == ((publication_id, payload_digest),), "PART_STATE_MISMATCH")
-        if expected_run is not None:
+        ) == ((reference.publication_id, reference.payload_digest),), "PART_STATE_MISMATCH")
+        if authorization.expected_run is not None:
             run, *_ = validate_bundle(part.bundles[0].payload)
-            require(all(run.get(key) == value for key, value in expected_run.items()), "PART_RUN_MISMATCH")
+            require(all(run.get(key) == value for key, value in authorization.expected_run.items()), "PART_RUN_MISMATCH")
         try:
             sync_entry_tree(state_path, self.recovery_root)
         except OSError:
@@ -249,79 +265,3 @@ class JsonlResultSink:
             for bundle in verified.bundles
         )
         return PartDelivery(part.part_id, receipts)
-
-
-class JsonlResultPublisher:
-    """One execution's bounded buffer. The owner calls tick() and close()."""
-
-    def __init__(
-        self,
-        sink: JsonlResultSink,
-        started_at: datetime,
-        *,
-        mode: Literal["best_effort", "off"] = "best_effort",
-        max_bytes: int = MAX_PART_BYTES,
-        max_bundles: int = MAX_PART_BUNDLES,
-        flush_after_seconds: float = 30,
-        timer: Callable[[], float] = monotonic,
-    ) -> None:
-        require(mode in ("best_effort", "off"), "PART_PUBLICATION_MODE")
-        require(type(max_bytes) is int and 0 < max_bytes <= MAX_PART_BYTES, "PART_SIZE")
-        require(type(max_bundles) is int and 0 < max_bundles <= MAX_PART_BUNDLES, "PART_BUNDLE_COUNT")
-        require(type(flush_after_seconds) in (int, float) and 0 < flush_after_seconds < math.inf, "PART_FLUSH_AGE")
-        utc(started_at)
-        self._sink = sink
-        self._started_at = started_at
-        self._mode = mode
-        self._max_bytes = max_bytes
-        self._max_bundles = max_bundles
-        self._age = flush_after_seconds
-        self._timer = timer
-        self._lock = Lock()
-        self._buffer: dict[str, ResultBundle] = {}
-        self._execution: tuple[str, str] | None = None
-        self._size = 0
-        self._deadline = 0.0
-        self._closed = False
-
-    def enqueue(self, bundle: ResultBundle) -> tuple[PartDelivery, ...]:
-        """Accept a whole bundle and return any deliveries flushed during the call."""
-        with self._lock:
-            require(not self._closed, "PART_PUBLISHER_CLOSED")
-            if self._mode == "off":
-                return (PartDelivery(None, (build_receipt("off"),)),)
-            execution, _ = bundle_rows(bundle)
-            require(self._execution is None or execution == self._execution, "PART_EXECUTION_MISMATCH")
-            self._execution = execution
-            existing = self._buffer.get(bundle.publication_id)
-            if existing is not None:
-                require(existing == bundle, "PART_DUPLICATE_PUBLICATION")
-                return self._flush() if self._timer() >= self._deadline else ()
-            delivered = ()
-            if self._buffer and (self._timer() >= self._deadline or self._size + len(bundle.payload) > self._max_bytes):
-                delivered = self._flush()
-            if not self._buffer:
-                self._deadline = self._timer() + self._age
-            self._buffer[bundle.publication_id] = bundle
-            self._size += len(bundle.payload)
-            if self._size >= self._max_bytes or len(self._buffer) >= self._max_bundles:
-                delivered += self._flush()
-            return delivered
-
-    def tick(self) -> tuple[PartDelivery, ...]:
-        with self._lock:
-            return self._flush() if self._timer() >= self._deadline else ()
-
-    def close(self) -> tuple[PartDelivery, ...]:
-        with self._lock:
-            result = self._flush()
-            self._closed = True
-            return result
-
-    def _flush(self) -> tuple[PartDelivery, ...]:
-        if not self._buffer:
-            return ()
-        delivered = self._sink.publish(tuple(self._buffer.values()), self._started_at)
-        self._buffer.clear()
-        self._size = 0
-        return (delivered,)

@@ -365,7 +365,7 @@ class TestFileProviderInit:
         finally:
             provider.close()
 
-    def test_preserves_quality_binding_on_dataflow(self, tmp_path: Path) -> None:
+    def test_preserves_quality_binding_on_dataflow(self, tmp_path: Path, monkeypatch) -> None:
         binding = {"enabled": True, "profile_ref": "profile", "policy_ref": "policy"}
         data = {
             **MINIMAL_CONFIG,
@@ -383,10 +383,26 @@ class TestFileProviderInit:
                 }],
             }],
         }
+        import datacoolie.metadata.file_provider as file_provider_module
+
+        calls = 0
+        original = file_provider_module.build_quality_metadata
+
+        def count_builds(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(file_provider_module, "build_quality_metadata", count_builds)
         provider = FileProvider(config_path=_write_json_config(tmp_path, data), platform=LocalPlatform())
         provider.initialize()
         try:
             assert provider.get_dataflows()[0].model_dump()["quality"] == binding
+            quality = provider.quality_metadata_provider()
+            assert quality is provider
+            assert quality.get_inline_quality("df-1").flow.dataflow_id == "df-1"
+            assert calls == 1
+            assert quality.quality_protected_paths()
         finally:
             provider.close()
 

@@ -12,7 +12,8 @@ from datacoolie.core.models.connection import Connection
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
 from datacoolie.quality._semantics import RowCensus, evaluate_policy, row_check_fact
 from datacoolie.quality.results import ResultContext, build_bundle, freeze_evidence, project_reporting_rows
-from datacoolie.quality.results import _jsonl_local, jsonl
+from datacoolie.platforms import local_durable_io
+from datacoolie.quality.results import jsonl
 
 
 START = datetime(2026, 12, 6, 23, 59, 59, tzinfo=timezone.utc)
@@ -56,13 +57,9 @@ def test_two_concurrent_jobs_each_publish_two_targets(tmp_path):
     barrier = Barrier(2)
 
     def write_job(job):
-        publisher = jsonl.JsonlResultPublisher(sink, START)
         bundles = tuple(_bundle(f"{job}-{table}", job, table) for table in ("orders", "customers"))
-        for bundle in bundles:
-            assert publisher.enqueue(bundle) == ()
         barrier.wait(timeout=10)
-        result, = publisher.close()
-        return result, bundles
+        return sink.publish(bundles, START), bundles
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         output = list(pool.map(write_job, ("A", "B")))
@@ -152,7 +149,7 @@ sink.publish((test["_bundle"]("lost-ack"),), test["START"])
 @linux
 def test_visible_manifest_with_failed_sync_needs_retry(tmp_path, monkeypatch):
     sink = _sink(tmp_path)
-    real_sync = _jsonl_local.sync_directory
+    real_sync = local_durable_io.sync_directory
 
     def fail_after_link(path):
         if path.name == "manifests" and list(path.glob("*.json")):
@@ -160,7 +157,7 @@ def test_visible_manifest_with_failed_sync_needs_retry(tmp_path, monkeypatch):
         real_sync(path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_jsonl_local, "sync_directory", fail_after_link)
+        patch.setattr(local_durable_io, "sync_directory", fail_after_link)
         unknown = sink.publish((_bundle("manifest-unsynced"),), START)
         assert unknown.receipts[0]["status"] == "UNKNOWN"
         assert sink.read(unknown.part_id).bundles
@@ -171,7 +168,7 @@ def test_visible_manifest_with_failed_sync_needs_retry(tmp_path, monkeypatch):
 @linux
 def test_retry_rechecks_newly_visible_ancestors_above_configured_root(tmp_path, monkeypatch):
     sink = _sink(tmp_path / "new-parent" / "child")
-    sync = _jsonl_local.sync_directory
+    sync = local_durable_io.sync_directory
 
     def fail_ancestor(path):
         if path == tmp_path and list((sink.root / "manifests").glob("*.json")):
@@ -179,7 +176,7 @@ def test_retry_rechecks_newly_visible_ancestors_above_configured_root(tmp_path, 
         sync(path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_jsonl_local, "sync_directory", fail_ancestor)
+        patch.setattr(local_durable_io, "sync_directory", fail_ancestor)
         outcome = sink.publish((_bundle("ancestor"),), START)
         assert outcome.receipts[0]["status"] == "UNKNOWN"
         assert sink.retry(outcome.part_id).receipts[0]["status"] == "UNKNOWN"
@@ -231,21 +228,16 @@ def test_racing_same_part_with_independent_recovery_roots(tmp_path, monkeypatch,
 
 
 @linux
-def test_partition_off_empty_details_and_time_flush(tmp_path):
+def test_partition_off_empty_details(tmp_path):
     sink = _sink(tmp_path, partition_by_date=False)
-    now = [0.0]
-    publisher = jsonl.JsonlResultPublisher(sink, START, timer=lambda: now[0], flush_after_seconds=1)
     bundle = _bundle("no-details", detail=False)
-    assert publisher.enqueue(bundle) == publisher.tick() == ()
-    now[0] = 1.0
-    result, = publisher.tick()
+    result = sink.publish((bundle,), START)
     part = sink.read(result.part_id)
     assert part.partition_date is None
     assert len(list((sink.root / "runs").glob("*.jsonl"))) == 1
     assert not (sink.root / "groups").exists()
     assert json.loads(part.manifest)["files"]["groups"] == {"path": None, "size": 0, "count": 0, "digest": None}
     assert part.bundles == (bundle,)
-    assert publisher.close() == ()
 
 
 @linux
@@ -255,21 +247,6 @@ def test_publishers_expose_whole_publication_digest_across_parts(tmp_path):
     bundles = [sink.read(output.part_id).bundles[0] for output in outputs]
     assert len({bundle.publication_id for bundle in bundles}) == 1
     assert bundles[0].payload_digest == bundles[1].payload_digest != bundles[2].payload_digest
-
-
-@linux
-def test_size_rollover_keeps_whole_bundles_and_rejects_other_job(tmp_path):
-    sink = _sink(tmp_path)
-    first, second = _bundle("first"), _bundle("second")
-    publisher = jsonl.JsonlResultPublisher(sink, START, max_bytes=max(len(first.payload), len(second.payload)) + 1)
-    assert publisher.enqueue(first) == ()
-    first_part, = publisher.enqueue(second)
-    assert sink.read(first_part.part_id).bundles == (first,)
-    with pytest.raises(ConfigurationError) as error:
-        publisher.enqueue(_bundle("other", "other-job"))
-    assert error.value.details["reason_code"] == "PART_EXECUTION_MISMATCH"
-    second_part, = publisher.close()
-    assert sink.read(second_part.part_id).bundles == (second,)
 
 
 @linux
@@ -288,14 +265,64 @@ def test_recovery_store_failure_prevents_any_sink_write(tmp_path, monkeypatch):
     assert not sink.root.exists()
 
 
-def test_partition_option_requires_a_boolean_and_off_creates_no_files(tmp_path):
+def test_partition_option_requires_a_boolean(tmp_path):
     with pytest.raises(ConfigurationError) as error:
         _sink(tmp_path, partition_by_date="false")
     assert error.value.details["reason_code"] == "PART_PARTITION_FLAG"
+
+
+@linux
+def test_managed_delivery_requires_verified_final_before_envelope_read(tmp_path, monkeypatch):
     sink = _sink(tmp_path)
-    publisher = jsonl.JsonlResultPublisher(sink, START, mode="off")
-    delivery, = publisher.enqueue(_bundle("off", detail=False))
-    assert delivery.part_id is None
-    assert delivery.receipts[0]["status"] == "NOT_REQUESTED"
-    assert publisher.close() == ()
-    assert list(tmp_path.iterdir()) == []
+    bundle = _bundle("managed")
+    part_id = "a" * 32
+    reference = sink.prepare_managed(bundle, START, part_id)
+    assert isinstance(reference, jsonl.ManagedResultRef)
+    assert sink.recovery_part_ids() == ()
+    with pytest.raises(FileNotFoundError):
+        sink.retry(part_id)
+
+    def unexpected_read(*args):
+        pytest.fail("An envelope was read before final authorization")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jsonl, "read_bytes", unexpected_read)
+        with pytest.raises(ConfigurationError) as refused:
+            sink.deliver_managed(resolve_verified_final=lambda: reference)
+        assert refused.value.details["reason_code"] == "PART_FINAL_REQUIRED"
+
+        def refused_final():
+            raise OSError("Business final is unavailable")
+
+        with pytest.raises(OSError, match="Business final is unavailable"):
+            sink.deliver_managed(resolve_verified_final=refused_final)
+    assert not sink.root.exists()
+    delivery = sink.deliver_managed(resolve_verified_final=lambda: jsonl.VerifiedManagedResult(reference))
+    assert delivery.receipts[0]["status"] == "CONFIRMED"
+    assert sink.read(part_id).bundles == (bundle,)
+
+
+@linux
+def test_local_durable_io_distinguishes_conflict_from_invalid_files(tmp_path):
+    import os
+
+    file = tmp_path / "regular"
+    local_durable_io.put_immutable(file, b"longer")
+    local_durable_io.put_immutable(file, b"longer")
+    with pytest.raises(local_durable_io.PartConflict):
+        local_durable_io.put_immutable(file, b"short")
+    with pytest.raises(OSError, match="file size|size bound"):
+        local_durable_io.read_bytes(file, 5)
+    assert local_durable_io.read_bytes(file, 6) == b"longer"
+    with pytest.raises(FileNotFoundError):
+        local_durable_io.read_bytes(tmp_path / "absent", 6)
+
+    symbolic = tmp_path / "symlink"
+    symbolic.symlink_to(file)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    for special in (symbolic, fifo):
+        with pytest.raises(OSError):
+            local_durable_io.put_immutable(special, b"longer")
+        with pytest.raises(OSError):
+            local_durable_io.read_bytes(special, 6)

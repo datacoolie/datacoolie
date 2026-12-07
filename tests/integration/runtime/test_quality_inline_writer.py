@@ -15,12 +15,134 @@ from deltalake import DeltaTable
 from tests.integration.runtime.test_quality_inline_step1 import _metadata
 
 from datacoolie.engines._polars.transforms import add_system_columns
+from datacoolie.engines.contracts.quality import QualityCapability
 from datacoolie.orchestration import inline_runner
 from datacoolie.orchestration.execution import _inline_claims as claims
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.runtime_qualification]
 RUNNER = [sys.executable, "-m", "datacoolie.orchestration.inline_runner"]
+
+
+@pytest.mark.parametrize(("paired", "interrupted_at"), [
+    (False, "before-intent"), (False, "intent"), (False, "final"),
+    (True, "first-marker"), (True, "second-marker"), (True, "final"),
+])
+def test_provision_resumes_after_process_loss(tmp_path, paired, interrupted_at):
+    try:
+        claims.ext4_directory(tmp_path)
+    except OSError:
+        pytest.skip("requires a native Linux ext4 test directory")
+    root, main, quarantine = (tmp_path / name for name in ("state", "main", "quarantine"))
+    for table in (main, quarantine) if paired else (main,):
+        (table / "_delta_log").mkdir(parents=True)
+    code = """
+import os
+import signal
+import sys
+from pathlib import Path
+from datacoolie.orchestration.execution import _inline_claims as claims
+
+root, main, other = map(Path, sys.argv[1:4])
+interrupted_at = sys.argv[4]
+record = claims.record
+owner = ".datacoolie-inline-owner.json"
+def interrupt(path, value):
+    if interrupted_at == "before-intent" and path.name == "provision-intent.json":
+        os.kill(os.getpid(), signal.SIGKILL)
+    record(path, value)
+    if path == {
+        "intent": root / "provision-intent.json",
+        "first-marker": main / owner,
+        "second-marker": other / owner,
+        "final": root / "deployment.json",
+    }.get(interrupted_at):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+claims.record = interrupt
+claims.Deployment.provision(root, main, "table-main", "orders", None, fresh_targets=True,
+                           quarantine=claims.target_settings(other, "table-other") if other.exists() else None)
+"""
+    child = subprocess.run([sys.executable, "-c", code, str(root), str(main), str(quarantine), interrupted_at],
+                           capture_output=True, text=True, timeout=20)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    kwargs = {"fresh_targets": True}
+    if paired:
+        kwargs["quarantine"] = claims.target_settings(quarantine, "table-other")
+    if interrupted_at == "before-intent":
+        with pytest.raises(OSError, match="no provisioning intent"):
+            claims.Deployment.provision(root, main, "table-main", "orders", None, **kwargs)
+        assert not (main / ".datacoolie-inline-owner.json").exists()
+        root = tmp_path / "replacement"
+        intended = None
+    else:
+        intended = claims.read_record(root / "provision-intent.json")["state_id"]
+        with pytest.raises(OSError, match="intent changed"):
+            claims.Deployment.provision(root, main, "table-main", "different", None, **kwargs)
+    state_id = claims.Deployment.provision(root, main, "table-main", "orders", None, **kwargs)
+    if intended is not None:
+        assert state_id == intended
+    deployment = claims.Deployment.open(root, state_id)
+    assert len(deployment.targets) == (2 if paired else 1)
+    (deployment.batches / "reservation").mkdir()
+    with pytest.raises(OSError, match="no longer eligible"):
+        claims.Deployment.provision(root, main, "table-main", "orders", None, **kwargs)
+
+
+def test_provision_rechecks_all_markers_and_syncs_visible_intent(tmp_path, monkeypatch):
+    from datacoolie.platforms import local_durable_io
+
+    try:
+        claims.ext4_directory(tmp_path)
+    except OSError:
+        pytest.skip("requires a native Linux ext4 test directory")
+    root, main, quarantine = (tmp_path / name for name in ("state", "main", "quarantine"))
+    for table in (main, quarantine):
+        (table / "_delta_log").mkdir(parents=True)
+    arguments = (root, main, "table-main", "orders", None)
+    options = {"fresh_targets": True, "quarantine": claims.target_settings(quarantine, "table-other")}
+    intent = root / "provision-intent.json"
+    sync = local_durable_io.sync_directory
+
+    def fail_after_link(path):
+        if path == root and intent.is_file():
+            raise OSError("injected fsync failure after linking intent")
+        sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_durable_io, "sync_directory", fail_after_link)
+        with pytest.raises(OSError, match="injected fsync failure"):
+            claims.Deployment.provision(*arguments, **options)
+    original_id = claims.read_record(intent)["state_id"]
+    assert not (main / ".datacoolie-inline-owner.json").exists()
+    assert claims.Deployment.provision(*arguments, **options) == original_id
+
+    # A separate pair loses the first marker write, then the second target
+    # is acquired by another deployment before retry.
+    extra = tmp_path / "extra"
+    (extra / "_delta_log").mkdir(parents=True)
+    other = tmp_path / "other"
+    (other / "_delta_log").mkdir(parents=True)
+    arguments = (tmp_path / "other-state", extra, "extra", "orders", None)
+    options["quarantine"] = claims.target_settings(other, "other")
+    marker = ".datacoolie-inline-owner.json"
+    record = claims.record
+
+    def fail_first_marker(path, value):
+        if path == extra / marker:
+            raise OSError("injected marker failure")
+        record(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "record", fail_first_marker)
+        with pytest.raises(OSError, match="injected marker failure"):
+            claims.Deployment.provision(*arguments, **options)
+    competing_id = claims.Deployment.provision(tmp_path / "competing", other, "other", "orders", None,
+                                               fresh_targets=True)
+    with pytest.raises(OSError, match="target already assigned"):
+        claims.Deployment.provision(*arguments, **options)
+    assert not (extra / marker).exists()
+    assert claims.read_record(other / marker)["state_id"] == competing_id
 
 
 @pytest.fixture
@@ -118,6 +240,16 @@ if "_worker" in sys.argv:
     DataCoolieDriver._create_source_reader = source
     pl.LazyFrame.sink_delta = sink
     delta.post_commit = forbidden_maintenance
+    if os.environ.get("C2_EVALUATOR_ONLY"):
+        from datacoolie.engines import PolarsEngine
+        from datacoolie.engines.contracts.quality import QualityCapability
+
+        PolarsEngine.quality_capabilities = lambda self: frozenset({QualityCapability.EVALUATION})
+    if os.environ.get("C2_FAIL_STAGE"):
+        def fail_stage(*args, **kwargs):
+            raise pl.exceptions.ComputeError("injected Parquet stage failure")
+
+        pl.LazyFrame.sink_parquet = fail_stage
     pair_fault = os.environ.get("C2_PAIR_FAULT")
     if pair_fault == "main_pre_entry_error":
         from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
@@ -298,6 +430,37 @@ def test_inline_writer_claim_failure_and_missing_ledger_stop_before_source(write
     assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
     assert DeltaTable(target).version() == 0
     assert not (probe / "source-calls").exists()
+
+
+@pytest.mark.parametrize("phase", ["supervisor", "worker"])
+def test_inline_c2_missing_capability_stops_before_source(writer_case, probe, monkeypatch, phase):
+    from datacoolie.engines import PolarsEngine
+
+    root, _, _, _, target, _ = writer_case
+    if phase == "supervisor":
+        monkeypatch.setattr(PolarsEngine, "quality_capabilities",
+                            lambda self: frozenset({QualityCapability.EVALUATION}))
+    else:
+        monkeypatch.setenv("C2_EVALUATOR_ONLY", "1")
+
+    assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
+    assert (_batch(root) / "claim.json").exists() is (phase == "worker")
+    assert not (probe / "source-calls").exists()
+    assert not (probe / "writer-calls").exists()
+    assert DeltaTable(target).version() == 0
+
+
+def test_inline_native_stage_failure_never_invokes_writer(writer_case, probe, monkeypatch):
+    root, _, _, _, target, _ = writer_case
+    monkeypatch.setenv("C2_FAIL_STAGE", "1")
+
+    reply = _submit(writer_case)
+    assert reply["disposition"] == "FINAL"
+    assert reply["final"]["writer_effect"] == "NOT_INVOKED"
+    assert reply["final"]["reason"] == "INLINE_CANDIDATE_ERROR"
+    assert not (_batch(root) / "invoked.json").exists()
+    assert not (probe / "writer-calls").exists()
+    assert DeltaTable(target).version() == 0
 
 
 def test_inline_writer_uncorrelated_final_stops_resubmission_before_source(writer_case, probe):

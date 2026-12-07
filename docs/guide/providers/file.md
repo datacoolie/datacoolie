@@ -128,7 +128,7 @@ only Quality sheets or include the usual `connections`, `dataflows`, and
 | Sheet | Columns containing JSON text |
 |---|---|
 | `quality_profiles` | `checks` |
-| `quality_policies` | `row_groups`, `aggregate`, `overall`, `actions`, `publication` |
+| `quality_policies` | `row_groups`, `aggregate`, `actions`, `publication` |
 | `quality_assessments` | `target`, `selection` |
 | `dataflows` | `quality`, for example `{"enabled":false}` |
 
@@ -137,6 +137,8 @@ column of a Quality sheet, use a JSON string such as `"sales"`, `null` for
 explicit null, or a blank cell to omit the field. A header-only Quality
 sheet represents `[]`. Omit the sheet to leave the section absent.
 Use literal cells for all Quality fields and keep each JSON value in one cell.
+The overall verdict uses all configured groups. Existing `overall` cells with
+`{"require_all_configured_groups":true}` are accepted for compatibility.
 
 To pin the metadata schema, use a sheet named `_metadata` with headers
 `key` and `value` and one row containing `$schema` and the versioned schema

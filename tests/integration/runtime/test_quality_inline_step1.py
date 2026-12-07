@@ -97,7 +97,7 @@ def test_inline_observe_and_block_share_one_staged_pinned_candidate(case, monkey
     ids = []
     candidates = []
     sequence = []
-    real_evaluate = inline_quality.evaluate_quality
+    real_evaluate = PolarsEngine.evaluate_quality
     real_build = inline_quality.build_bundle
 
     def build(*args, **kwargs):
@@ -105,9 +105,9 @@ def test_inline_observe_and_block_share_one_staged_pinned_candidate(case, monkey
         sequence.append(bundle.stage)
         return bundle
 
-    def evaluate(candidate, *args, **kwargs):
+    def evaluate(self, candidate, *args, **kwargs):
         candidates.append(candidate)
-        return real_evaluate(candidate, *args, **kwargs)
+        return real_evaluate(self, candidate, *args, **kwargs)
 
     def observer(candidate):
         sequence.append("observe")
@@ -116,7 +116,7 @@ def test_inline_observe_and_block_share_one_staged_pinned_candidate(case, monkey
         ids.extend(persisted["id"].to_list())
         assert {"__created_at", "__dataflow_run_id"} <= set(persisted.columns)
 
-    monkeypatch.setattr(inline_quality, "evaluate_quality", evaluate)
+    monkeypatch.setattr(PolarsEngine, "evaluate_quality", evaluate)
     monkeypatch.setattr(inline_quality, "build_bundle", build)
     with _driver(_metadata(root, action=action, version=version), monkeypatch) as driver:
         runtime = driver._qualify_inline_quality("orders-flow", stage_root=root / "stage", observe_candidate=observer)
@@ -203,11 +203,10 @@ def test_c2_row_cap_never_delivers_a_truncated_candidate(case, monkeypatch):
 
 def test_target_replacement_blocks_simulated_admission_after_quality_pass(case, monkeypatch):
     import polars as pl
-    from datacoolie.orchestration.execution import inline_quality
 
     root, target = case
     before = _files(target)
-    evaluate = inline_quality.evaluate_quality
+    evaluate = PolarsEngine.evaluate_quality
     renamed = target.with_name("previous")
 
     def replace_after_check(*args, **kwargs):
@@ -216,7 +215,7 @@ def test_target_replacement_blocks_simulated_admission_after_quality_pass(case, 
         pl.DataFrame({"id": [51]}).write_delta(target)
         return facts
 
-    monkeypatch.setattr(inline_quality, "evaluate_quality", replace_after_check)
+    monkeypatch.setattr(PolarsEngine, "evaluate_quality", replace_after_check)
     with _driver(_metadata(root, action="block", version=1), monkeypatch) as driver:
         runtime = driver._qualify_inline_quality("orders-flow", stage_root=root / "stage", observe_candidate=_forbidden)
     assert runtime.status == DataFlowStatus.FAILED and runtime.final_attempt.destination is None

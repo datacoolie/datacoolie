@@ -9,6 +9,7 @@ from pyspark.sql import DataFrame, SparkSession, functions as sf
 
 from datacoolie.core.constants import Format
 from datacoolie.core.exceptions import EngineError
+from datacoolie.core.models.quality import QualityPolicy, QualityProfile
 from datacoolie.core.models.transform import HashColumn, MaskingRule, ValueRule
 from datacoolie.engines._spark import database as spark_database
 from datacoolie.engines._spark import delta as spark_delta
@@ -20,6 +21,7 @@ from datacoolie.engines._spark import type_mapping as spark_type_mapping
 from datacoolie.engines._spark.session_builder import get_or_create_spark_session
 from datacoolie.engines._spark.iceberg import operations as spark_iceberg_operations
 from datacoolie.engines.base import BaseEngine
+from datacoolie.engines.contracts.quality import QualityCapability, QualityEvaluation, QualityMode
 from datacoolie.engines.contracts.windows import WindowSpec
 from datacoolie.logging.runtime.manager import get_logger
 from datacoolie.platforms.base import BasePlatform
@@ -83,6 +85,29 @@ class SparkEngine(BaseEngine[DataFrame]):
     def spark_major_version(self) -> int:
         """Return the active Spark runtime's major version."""
         return int(self._spark.version.split(".")[0])
+
+    def quality_capabilities(self) -> frozenset[QualityCapability]:
+        """Return Quality operations qualified for the active Spark runtime."""
+        if self._spark.version != "3.5.9":
+            return frozenset()
+        return frozenset({QualityCapability.EVALUATION})
+
+    def evaluate_quality(
+        self,
+        frame: DataFrame,
+        profile: QualityProfile,
+        policy: QualityPolicy,
+        *,
+        mode: QualityMode,
+    ) -> QualityEvaluation:
+        """Evaluate one supplied Spark candidate using the native evaluator."""
+        if QualityCapability.EVALUATION not in self.quality_capabilities():
+            raise self._unsupported_quality(QualityCapability.EVALUATION)
+
+        from datacoolie.engines._spark.quality import evaluate_quality
+
+        native = evaluate_quality(frame, profile, policy, mode=mode)
+        return QualityEvaluation(native.facts)
 
     def target_name_identity(self, *, fmt: str, table_name: str) -> Optional[Tuple[str, str]]:
         """Pure projection of qualified, already-loaded native catalog state."""

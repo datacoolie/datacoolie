@@ -6,16 +6,16 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
+from typing import Protocol
 
 import polars as pl
 from deltalake.exceptions import DeltaError, TableNotFoundError
 
 from datacoolie.core.exceptions import EngineError
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
-from datacoolie.engines._polars.quality import evaluate_quality
-from datacoolie.quality._semantics import EvaluationFacts
+from datacoolie.engines.contracts.quality import QualityEvaluation, QualityMode
+from datacoolie.engines._polars.delta_files import active_delta_file
+from datacoolie.quality import EvaluationFacts
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,24 +45,21 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _active_file(root: Path, uri: str) -> Path:
-    if uri.startswith("file://"):
-        location = urlsplit(uri)
-        if location.netloc or location.query or location.fragment:
-            raise _error("SNAPSHOT_FILE_UNSUPPORTED")
-        uri = url2pathname(location.path)
-    path = Path(uri)
-    resolved = path.resolve()
-    if not path.is_absolute() or resolved != path or not resolved.is_relative_to(root):
-        raise _error("SNAPSHOT_FILE_OUTSIDE_TARGET")
-    if not stat.S_ISREG(resolved.stat().st_mode):
-        raise _error("SNAPSHOT_FILE_UNSUPPORTED")
-    return resolved
+class SnapshotEvaluator(Protocol):
+    def __call__(
+        self, frame: pl.LazyFrame, profile: QualityProfile, policy: QualityPolicy, /, *, mode: QualityMode,
+    ) -> QualityEvaluation: ...
 
 
 def assess_snapshot(
-    delta_table: type, root: Path, version: int, profile: QualityProfile, policy: QualityPolicy,
+    delta_table: type,
+    root: Path,
+    version: int,
+    profile: QualityProfile,
+    policy: QualityPolicy,
+    evaluator: SnapshotEvaluator,
 ) -> AssessedSnapshot:
+    """Evaluate the retained version inside the physical identity checks."""
     transaction_log = root / "_delta_log"
     try:
         if transaction_log.is_symlink():
@@ -90,10 +87,10 @@ def assess_snapshot(
         raise _error("SNAPSHOT_IDENTITY_UNAVAILABLE")
 
     try:
-        files = {_active_file(root, uri) for uri in table.file_uris()}
+        files = {active_delta_file(root, uri) for uri in table.file_uris()}
         fingerprints = {path: _file_identity(path) for path in files}
         candidate = pl.scan_delta(table)
-        facts = evaluate_quality(candidate, profile, policy, mode="standalone").facts
+        facts = evaluator(candidate, profile, policy, mode="standalone").facts
         if (
             root.resolve() != root
             or identity != (_directory_identity(root), _directory_identity(transaction_log))

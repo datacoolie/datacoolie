@@ -25,13 +25,16 @@ Python dependencies from system drivers and runtime configuration.
 For the canonical project, install one of these profiles:
 
 ```bash
-python -m pip install "datacoolie[cli,polars-delta]==0.2.0"
+python -m pip install "datacoolie[cli,polars-delta]==0.3.0"
 # or
-python -m pip install "datacoolie[cli,spark-delta]==0.2.0"
+python -m pip install "datacoolie[cli,spark-delta]==0.3.0"
 ```
 
-The examples target the current checkout/release line `0.2.0`. Check the
-installed package before following a recipe:
+The current repository checkout builds package version `0.3.0`. If that
+version is available from your package index, install one of these profiles.
+For an unreleased checkout, build and install its wheel from the repository.
+
+Check the installed package before following a recipe:
 
 ```bash
 python -c "import datacoolie, sys; print(sys.executable); print(datacoolie.__version__); print(datacoolie.__file__)"
@@ -42,24 +45,22 @@ The file path should be the interpreter's installed package, not an unrelated
 checkout when you are testing a downloaded project. A source checkout can be
 used deliberately during development; record that boundary in the run log.
 
-If `0.2.0` is not published yet, do not silently substitute an older release.
 From the repository directory that contains `pyproject.toml`, build and install
-the matching wheel from the same source revision instead:
+the matching wheel from the same source revision:
 
 ```bash
 python -m pip install --upgrade build
 python -m build --wheel
 python -m pip install --force-reinstall \
-  "dist/datacoolie-0.2.0-py3-none-any.whl[cli,polars-delta]"
+  "dist/datacoolie-0.3.0-py3-none-any.whl[cli,polars-delta]"
 # For the Spark route, use this wheel target instead:
-# "dist/datacoolie-0.2.0-py3-none-any.whl[cli,spark-delta]"
+# "dist/datacoolie-0.3.0-py3-none-any.whl[cli,spark-delta]"
 ```
 
 The isolated build installs its declared build backend, and the wheel target
-includes the CLI plus the selected engine/table-format extras. The wheel
-command is the preview/source handoff used by this guide. It keeps the package
-identity at `0.2.0`; the extracted example project remains outside the source
-checkout and must still report `datacoolie.__file__` before a run.
+includes the CLI plus the selected engine/table-format extras. It keeps the
+package identity at `0.3.0`. The extracted example project remains outside
+the source checkout and must still report `datacoolie.__file__` before a run.
 An editable install (`python -m pip install -e .`) is for framework
 development only and is not the packaged-project qualification path.
 
@@ -71,7 +72,7 @@ Linux or macOS:
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install "datacoolie[cli,polars-delta]==0.2.0"
+python -m pip install "datacoolie[cli,polars-delta]==0.3.0"
 ```
 
 Windows PowerShell:
@@ -80,13 +81,13 @@ Windows PowerShell:
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install "datacoolie[cli,polars-delta]==0.2.0"
+python -m pip install "datacoolie[cli,polars-delta]==0.3.0"
 ```
 
 If PowerShell blocks script activation, run the interpreter directly instead:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install "datacoolie[cli,polars-delta]==0.2.0"
+.\.venv\Scripts\python.exe -m pip install "datacoolie[cli,polars-delta]==0.3.0"
 ```
 
 ## Spark prerequisites

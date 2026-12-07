@@ -253,6 +253,11 @@ def freeze_evidence(
     return ResultEvidence(_encode_record(run), children)
 
 
+def terminal_publication_id(quality_run_id: str) -> str:
+    """Return the publication identity of a run's terminal Result."""
+    return wire_id("publication", quality_run_id, "terminal")
+
+
 def build_bundle(
     evidence: ResultEvidence,
     *,
@@ -273,4 +278,5 @@ def build_bundle(
     require(sum(len(record) + 1 for record in records) <= MAX_BUNDLE_BYTES, "BUNDLE_SIZE")
     payload = b"\n".join((*records, b""))
     validate_bundle(payload)
-    return ResultBundle(wire_id("publication", run_id, stage), stage, payload, len(records))
+    publication_id = terminal_publication_id(run_id) if stage == "terminal" else wire_id("publication", run_id, stage)
+    return ResultBundle(publication_id, stage, payload, len(records))

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from datacoolie.metadata.base import BaseMetadataProvider, MetadataCache
 from datacoolie.metadata.contracts.context import MetadataProviderStartupContext
+from datacoolie.metadata.contracts.quality import QualityMetadataProvider
 from datacoolie.metadata.resolution.query import QueryReference, classify_query
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ __all__ = [
     "FileProvider",
     "MetadataCache",
     "MetadataProviderStartupContext",
+    "QualityMetadataProvider",
     "QueryReference",
     "classify_query",
 ]
