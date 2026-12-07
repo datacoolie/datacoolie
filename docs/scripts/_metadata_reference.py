@@ -51,6 +51,9 @@ FIELD_NOTES: dict[str, str] = {
     "dataflows[].destination.merge_keys": "Required by `merge_upsert`, `scd2`, and key-based `merge_overwrite`; a usable watermark replacement window does not need keys.",
     "dataflows[].transform.schema_hints": "Column-level type declarations. They take effect only when the source connection permits schema hints and the selected engine/type system supports the value. See [dataflow-level hints](../guide/metadata/data-types.md#hints-for-one-dataflow).",
     "schema_hints[].hints": "Shared hints are selected by connection/table identity and are distinct from inline `dataflows[].transform.schema_hints`. See [shared hints](../guide/metadata/data-types.md#global-hints-for-a-source-table).",
+    "dataflows[].quality.enabled": "An enabled binding currently stops ETL before Source. Omit the binding or set this field to false for ordinary ETL.",
+    "dataflows[].quality.profile_ref": "Exact profile name in the same workspace. Required when `enabled` is true.",
+    "dataflows[].quality.policy_ref": "Exact policy name in the same workspace. Required when `enabled` is true.",
     "dataflows[].destination.configure.write_options": "Engine-specific write options for this destination; matching keys override connection write options.",
     "valueRule.operation": "Normalization action applied to the selected columns; conditional fields below depend on this value.",
     "valueRule.columns": "Columns to which this value rule applies.",
@@ -88,6 +91,8 @@ CONDITIONAL_REQUIRED = {
     "dataflows[].source.connection",
     "dataflows[].destination.connection_name",
     "dataflows[].destination.connection",
+    "dataflows[].quality.profile_ref",
+    "dataflows[].quality.policy_ref",
 }
 
 
@@ -104,6 +109,10 @@ DISPLAY_NAMES = {
     "ValueRule": "Value rule",
     "HashColumn": "Hash column",
     "MaskingRule": "Masking rule",
+    "QualityFlowBinding": "Inline Quality binding",
+    "QualityProfile": "Quality profile",
+    "QualityPolicy": "Quality policy",
+    "QualityAssessment": "Quality assessment",
 }
 
 PRIMARY_DEFINITIONS = (
@@ -476,6 +485,10 @@ def _append_definition(
         "Destination": "dataflows[].destination",
         "Transform": "dataflows[].transform",
         "SharedSchemaHint": "schema_hints[]",
+        "QualityFlowBinding": "dataflows[].quality",
+        "QualityProfile": "quality_profiles[]",
+        "QualityPolicy": "quality_policies[]",
+        "QualityAssessment": "quality_assessments[]",
     }.get(definition, f"{definition[0].lower()}{definition[1:]}")
     rows, _ = _definition_rows(node, schema, prefix)
     description = _clean(node.get("description", ""))
@@ -572,12 +585,15 @@ def render_metadata_reference(
             sections.extend(["", f"#### `connection_type: {connection_type}`", "", _table(rows, endpoint=connection_type)])
 
     _append_definition(sections, schema, rules, "DataFlow")
+    _append_definition(sections, schema, rules, "QualityFlowBinding", level=3)
     _append_definition(sections, schema, rules, "Source")
     _append_definition(sections, schema, rules, "Transform")
     for definition in ("SchemaHint", "AdditionalColumn", "ValueRule", "HashColumn", "MaskingRule"):
         _append_definition(sections, schema, rules, definition, level=3)
     _append_definition(sections, schema, rules, "Destination")
     _append_definition(sections, schema, rules, "PartitionColumn", level=3)
+    for definition in ("QualityProfile", "QualityPolicy", "QualityAssessment"):
+        _append_definition(sections, schema, rules, definition)
 
     source = _defs(schema).get("Source")
     rejected_source_fields = (

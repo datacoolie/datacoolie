@@ -147,8 +147,13 @@ def parse_args() -> argparse.Namespace:
 
     # Common
     parser.add_argument(
-        "--stage", required=True, help="Stage name(s) — passed raw to driver.run()"
+        "--stage", help="Stage name(s) — passed raw to driver.run()"
     )
+    parser.add_argument("--quality-assessment", help="Run one Standalone Quality assessment")
+    parser.add_argument("--quality-version", type=int, help="Pinned Delta version for Standalone Quality")
+    parser.add_argument("--quality-workspace-id", help="Workspace of the assessment")
+    parser.add_argument("--quality-recovery-root", help="Recovery root for best-effort Quality delivery")
+    parser.add_argument("--fail-on-quality-fail", action="store_true")
     parser.add_argument(
         "--column-name-mode", default="lower", choices=["lower", "snake"]
     )
@@ -276,8 +281,29 @@ def parse_args() -> argparse.Namespace:
         if value is not None and not value.strip():
             parser.error(f"--{option_name.replace('_', '-')} must be a non-empty path")
     _validate_source_args(parser, args)
+    _validate_quality_args(parser, args)
+    if args.quality_assessment is not None and args.state_base_path and not args.watermark_path:
+        args.watermark_path = str(Path(args.state_base_path) / "watermarks")
     _apply_runtime_defaults(args)
     return args
+
+
+def _validate_quality_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.quality_assessment is None:
+        if args.stage is None:
+            parser.error("--stage is required for ETL and replay")
+        if any(value is not None for value in (args.quality_version, args.quality_workspace_id,
+                                               args.quality_recovery_root)) or args.fail_on_quality_fail:
+            parser.error("Quality options require --quality-assessment")
+        return
+    if not args.quality_assessment.strip() or args.quality_version is None or args.quality_version < 0:
+        parser.error("Standalone Quality requires an assessment name and a non-negative --quality-version")
+    if args.engine != "polars" or args.platform != "local" or args.metadata_source != "file":
+        parser.error("Standalone Quality requires Polars, LocalPlatform and FileProvider")
+    if args.stage is not None or args.replay_start or args.replay_end or args.dataflow or args.dry_run:
+        parser.error("Standalone Quality requires a dedicated invocation")
+    if args.metadata_document is not None or args.metadata_bindings or args.engine_setup_function or args.storage_options:
+        parser.error("Standalone Quality requires prepared local metadata and a local Delta connection")
 
 
 def _validate_source_args(
@@ -474,12 +500,62 @@ def _run_engine_setup(
     setup_function(engine=engine, args=list(setup_args))
 
 
+def _quality_exit(args: argparse.Namespace) -> int:
+    from datacoolie.core.exceptions import DataCoolieError
+    from datacoolie.platforms.local_platform import LocalPlatform
+    from datacoolie.quality.results import validate_bundle
+    from datacoolie.quality.results._wire import WIRE_CODE, canonical_json
+
+    try:
+        with phase("engine_creation_s"):
+            from datacoolie.engines.polars_engine import PolarsEngine
+
+            platform = LocalPlatform()
+            engine = PolarsEngine(platform=platform)
+        provider = _build_metadata("file", args)
+        with DataCoolieDriver(
+            engine=engine, metadata_provider=provider, platform=platform,
+            artifact_base_path=args.artifact_base_path, metadata_base_path=args.metadata_base_path,
+            sql_base_path=args.sql_base_path,
+        ) as driver:
+            with phase("execution_s"):
+                outcome = driver.run_quality(
+                    args.quality_assessment, version=args.quality_version, workspace_id=args.quality_workspace_id,
+                    recovery_root=args.quality_recovery_root, log_base_path=args.log_path,
+                )
+    except (DataCoolieError, OSError, ValueError, ImportError) as error:
+        code = error.details.get("reason_code") if isinstance(error, DataCoolieError) else None
+        if not isinstance(code, str) or not WIRE_CODE.fullmatch(code):
+            code = "QUALITY_PREFLIGHT_ERROR"
+        sys.stdout.buffer.write(canonical_json({"technical_error_code": code}) + b"\n")
+        return 2
+
+    sys.stdout.buffer.write(canonical_json({
+        "quality_run_id": outcome.quality_run_id,
+        "assessment_run_id": outcome.assessment_run_id,
+        "evaluation_status": outcome.evaluation_status,
+        "verdict": outcome.verdict,
+        "technical_error_code": outcome.technical_error_code,
+        "log_error_code": outcome.log_error_code,
+        "result": validate_bundle(outcome.result.payload),
+        "receipt": outcome.receipt,
+        "part_id": outcome.part_id,
+    }) + b"\n")
+    if outcome.technical_error_code:
+        return 2
+    if args.fail_on_quality_fail and outcome.verdict == "FAIL":
+        return 4
+    return 0
+
+
 @runtime_entrypoint
 def main() -> None:
     # All metadata documents and relative fixture paths use the product root
     # convention, independent of the shell directory used to invoke the CLI.
     os.chdir(DATACOOLIE_ROOT)
     args = parse_args()
+    if args.quality_assessment is not None:
+        raise SystemExit(_quality_exit(args))
 
     is_aws = args.platform == "aws"
     is_spark = args.engine == "spark"

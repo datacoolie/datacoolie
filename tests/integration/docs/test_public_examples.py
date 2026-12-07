@@ -441,6 +441,8 @@ def test_downloaded_transform_project_runs_one_focused_behavior(tmp_path: Path) 
 def test_incremental_project_persists_integer_watermark(tmp_path: Path) -> None:
     """The second run only writes the newly sequenced input row."""
     pytest.importorskip("polars")
+    import polars as pl
+
     archive_path = tmp_path / "incremental-project.zip"
     _zip_project(INCREMENTAL_PROJECT, archive_path)
     extract_root = tmp_path / "extracted"
@@ -454,6 +456,11 @@ def test_incremental_project_persists_integer_watermark(tmp_path: Path) -> None:
     command = [sys.executable, str(runner), "--state-base-path", str(runtime)]
     first = subprocess.run(command, cwd=tmp_path, env=environment, check=False, capture_output=True, text=True)
     assert first.returncode == 0, first.stdout + first.stderr
+    output = project / "data" / "output" / "orders"
+    first_files = set(output.glob("*.parquet"))
+    first_rows = pl.read_parquet(sorted(first_files))
+    assert sorted(first_rows["order_id"].to_list()) == [1, 2]
+
     with (project / "data" / "input" / "orders" / "orders.csv").open(
         "a", encoding="utf-8"
     ) as handle:
@@ -461,13 +468,14 @@ def test_incremental_project_persists_integer_watermark(tmp_path: Path) -> None:
     second = subprocess.run(command, cwd=tmp_path, env=environment, check=False, capture_output=True, text=True)
     assert second.returncode == 0, second.stdout + second.stderr
 
-    import polars as pl
-
-    output = project / "data" / "output" / "orders"
-    result = pl.concat([pl.read_parquet(path) for path in sorted(output.glob("*.parquet"))])
-    assert result.select("order_id").to_series().to_list() == [1, 2, 3]
+    final_files = set(output.glob("*.parquet"))
+    assert first_files < final_files
+    assert pl.read_parquet(sorted(first_files)).equals(first_rows)
+    new_rows = pl.read_parquet(sorted(final_files - first_files))
+    assert new_rows["order_id"].to_list() == [3]
     watermark = next((runtime / "watermarks").rglob("watermark_value.json"))
-    assert '"updated_sequence": 3' in watermark.read_text(encoding="utf-8")
+    sequence = json.loads(watermark.read_text(encoding="utf-8"))["updated_sequence"]
+    assert type(sequence) is int and sequence == 3
 
 
 @pytest.mark.integration

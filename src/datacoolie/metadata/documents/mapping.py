@@ -110,6 +110,9 @@ def build_single_dataflow(
     """Build one dataflow while resolving source/destination references."""
 
     raw_copy = copy.deepcopy(raw)
+    if "quality" in raw_copy and raw_copy["quality"] is None:
+        raise MetadataError("quality must be a non-null object", details={"field": "quality"})
+
     workspace_id = normalize_workspace_id(raw_copy.get("workspace_id"))
     source_raw: Dict[str, Any] = dict(raw_copy.get("source", {}))
     source_has_name = "connection_name" in source_raw

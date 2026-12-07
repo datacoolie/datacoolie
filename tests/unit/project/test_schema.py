@@ -37,6 +37,72 @@ def test_resolver_keeps_older_frameworks_on_older_contract() -> None:
     assert selected.descriptor.version == "0.1.0"
 
 
+@pytest.mark.parametrize("version", ["0.1.0", "0.2.0", "0.3.0"])
+def test_resolver_honors_exact_compatible_metadata_marker(version: str) -> None:
+    marker = f"{PUBLIC_SCHEMA_BASE_URL}/{version}/metadata.schema.json"
+    resolved, diagnostics = validate_metadata_schema(
+        {"$schema": marker, "connections": [], "dataflows": []},
+        framework_version="0.3.0",
+    )
+    assert resolved.descriptor.version == version
+    assert resolved.framework_version == "0.3.0"
+    assert diagnostics == ()
+
+
+def test_quality_schema_is_available_only_in_new_compatible_version() -> None:
+    draft_marker = f"{PUBLIC_SCHEMA_BASE_URL}/0.3.0/metadata.schema.json"
+    with pytest.raises(MetadataSchemaError, match=r"declares \$schema"):
+        resolve_metadata_schema("0.2.0", marker=draft_marker)
+
+    for marker in (None, LATEST_SCHEMA_URL):
+        assert resolve_metadata_schema("0.2.0", marker=marker).descriptor.version == "0.2.0"
+        assert resolve_metadata_schema("0.3.0", marker=marker).descriptor.version == "0.3.0"
+
+
+def test_quality_schema_accepts_quality_only_documents() -> None:
+    metadata = {
+        "quality_profiles": [{"name": "profile", "checks": [
+            {"name": "id", "type": "not_null", "column": "id"},
+        ]}],
+        "quality_policies": [{"name": "policy", "actions": {"standalone": {"action": "report"}},
+                              "row_groups": [{"name": "group", "composition": {"all": ["id"]}}]}],
+        "quality_assessments": [{"name": "orders", "target": {"connection_name": "local",
+                                                            "table": "orders"},
+                                 "profile_ref": "profile", "policy_ref": "policy",
+                                 "selection": {"kind": "full"}}],
+    }
+    _, diagnostics = validate_metadata_schema(metadata, framework_version="0.3.0")
+    assert diagnostics == ()
+
+    _, historical = validate_metadata_schema(
+        {**metadata, "$schema": f"{PUBLIC_SCHEMA_BASE_URL}/0.2.0/metadata.schema.json"},
+        framework_version="0.3.0",
+    )
+    assert historical
+
+
+@pytest.mark.parametrize(("quality", "valid"), [
+    ({"enabled": False}, True),
+    ({"enabled": False, "policy_ref": "policy"}, True),
+    ({"enabled": True, "profile_ref": "profile", "policy_ref": "policy"}, True),
+    (None, False),
+    ({"enabled": True, "policy_ref": "policy"}, False),
+    ({"enabled": False, "strategy": "automatic"}, False),
+    ({"enabled": False, "extra": True}, False),
+])
+def test_quality_schema_validates_closed_flow_binding(quality: object, valid: bool) -> None:
+    metadata = {"dataflows": [{"name": "flow", "source": {"connection_name": "local"},
+                               "destination": {"connection_name": "local", "table": "out"},
+                               "quality": quality}]}
+    _, diagnostics = validate_metadata_schema(metadata, framework_version="0.3.0")
+    assert (not diagnostics) == valid
+    if diagnostics:
+        assert any(issue.path.startswith("/dataflows/0/quality") for issue in diagnostics)
+
+    _, historical = validate_metadata_schema(metadata, framework_version="0.2.0")
+    assert historical
+
+
 def test_resolver_rejects_marker_for_a_different_resolved_schema() -> None:
     with pytest.raises(MetadataSchemaError, match=r"declares \$schema"):
         resolve_metadata_schema(

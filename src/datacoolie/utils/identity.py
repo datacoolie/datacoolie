@@ -83,6 +83,19 @@ def normalize_document_workspace(
         scope = normalize_workspace_id(row.get("workspace_id")) or inherited
         if scope is not None or "workspace_id" in row:
             row["workspace_id"] = scope
+    # Quality resources follow the surrounding workspace when it is
+    # unambiguous. Their scopes never change existing connection/flow IDs.
+    from datacoolie.core.constants import QUALITY_SECTION_KEYS
+
+    for section in QUALITY_SECTION_KEYS:
+        for row in result.get(section, []):
+            if not isinstance(row, dict):
+                continue
+            scope = normalize_workspace_id(row.get("workspace_id")) or inherited
+            if default is not None and scope != default:
+                raise ValueError("Quality workspace does not match provider workspace")
+            if scope is not None or "workspace_id" in row:
+                row["workspace_id"] = scope
     for flow in result.get("dataflows", []):
         if not isinstance(flow, dict):
             continue

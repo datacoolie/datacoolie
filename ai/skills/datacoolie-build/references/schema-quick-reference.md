@@ -21,6 +21,10 @@ Route topics directly to [connections](https://datacoolie.github.io/datacoolie/g
 [destination and load patterns](https://datacoolie.github.io/datacoolie/guide/metadata/destination-and-load-patterns/),
 [datatypes and schema hints](https://datacoolie.github.io/datacoolie/guide/metadata/data-types/),
 or the [validation checklist](https://datacoolie.github.io/datacoolie/guide/metadata/validation-checklist/).
+For Quality resources, follow
+[Quality metadata authoring](https://datacoolie.github.io/datacoolie/guide/metadata/#author-quality-metadata).
+Check the installed CLI's schema version, then validate the authored project
+and the artifact addressed by its build ID.
 For complete configuration, use the [metadata document guide](https://datacoolie.github.io/datacoolie/guide/metadata/#metadata-document),
 [API source configuration](https://datacoolie.github.io/datacoolie/guide/metadata/source-patterns/#api-source-configuration),
 and [incremental windows](https://datacoolie.github.io/datacoolie/guide/metadata/source-patterns/#incremental-windows-and-look-back).

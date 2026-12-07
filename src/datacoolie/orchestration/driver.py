@@ -26,9 +26,14 @@ from uuid import uuid4
 from contextlib import contextmanager
 from dataclasses import replace as _dc_replace
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from os import PathLike, fspath
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
+    from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
+    from datacoolie.orchestration.execution.inline_quality import InlineQualification
+    from datacoolie.orchestration.execution.standalone_quality import StandaloneQualityOutcome
+    from datacoolie.quality.results.jsonl import JsonlResultSink
     from datacoolie.core.models.connection import Connection
 
 from datacoolie.core.constants import (
@@ -1073,6 +1078,58 @@ class DataCoolieDriver:
     # ETL execution
     # ------------------------------------------------------------------
 
+    def run_quality(
+        self,
+        assessment_name: str,
+        *,
+        version: int,
+        workspace_id: str | None = None,
+        recovery_root: str | PathLike[str] | None = None,
+        log_base_path: str | PathLike[str] | None = None,
+    ) -> StandaloneQualityOutcome:
+        """Evaluate the full retained local Delta snapshot for one assessment.
+
+        Any session loggers supplied at Driver construction must already be
+        isolated from business data and ETL state. To defer all logging I/O
+        until assessment preflight, pass the Quality log root to this call.
+        """
+        from datacoolie.metadata.file_provider import FileProvider
+        from datacoolie.platforms.local_platform import LocalPlatform
+
+        with self._driver_operation("run_quality"):
+            started_at = utc_now()
+            if type(version) is not int or version < 0:
+                raise ConfigurationError("Quality requires a non-negative integer Delta version",
+                                         details={"reason_code": "QUALITY_VERSION_INVALID"})
+            if not isinstance(assessment_name, str) or not assessment_name.strip():
+                raise ConfigurationError("Quality requires an assessment name",
+                                         details={"reason_code": "ASSESSMENT_NAME_REQUIRED"})
+            provider = self._metadata_provider
+            platform = self._engine.platform
+            if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
+                raise ConfigurationError("Standalone Quality requires FileProvider and LocalPlatform",
+                                         details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
+            try:
+                from datacoolie.engines.polars_engine import PolarsEngine
+            except ImportError:
+                raise ConfigurationError("Standalone Quality requires Polars",
+                                         details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"}) from None
+            if not isinstance(self._engine, PolarsEngine) or self._config.dry_run:
+                raise ConfigurationError("Standalone Quality requires Polars execution",
+                                         details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"})
+            from datacoolie.orchestration.execution.standalone_quality import run_assessment
+
+            selection = provider.get_quality_assessment(assessment_name, workspace_id=workspace_id)
+            log_roots = tuple(session.config.output_path for session in self._session_loggers
+                              if session.config.output_path)
+            return run_assessment(
+                self._engine, platform, selection, version=version, started_at=started_at,
+                recovery_root=fspath(recovery_root) if recovery_root is not None else None,
+                log_base_path=fspath(log_base_path) if log_base_path is not None else self._effective_log_base_path,
+                protected_roots=provider.quality_protected_paths(), existing_log_roots=log_roots,
+                resolve_secrets=self._resolve_secrets_for_connection,
+            )
+
     def run_dataflow(
         self,
         stage: Optional[Union[str, List[str]]] = None,
@@ -1364,6 +1421,49 @@ class DataCoolieDriver:
             },
         )
 
+    def _qualify_inline_quality(
+        self, dataflow_id: str, *,
+        stage_root: str | PathLike[str],
+        observe_candidate: Callable[[Any], None] | None = None,
+        sink: JsonlResultSink | None = None,
+        writer_admission: InlineWriterAdmission | None = None,
+    ) -> DataFlowRuntimeInfo:
+        """Run one internal Inline qualification through Source and Transform."""
+        from pathlib import Path
+
+        from datacoolie.metadata.file_provider import FileProvider
+        from datacoolie.platforms.local_platform import LocalPlatform
+
+        with self._driver_operation("qualify_inline_quality"):
+            provider, platform = self._metadata_provider, self._engine.platform
+            if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
+                raise ConfigurationError("Inline qualification requires FileProvider and LocalPlatform")
+            from datacoolie.engines.polars_engine import PolarsEngine
+            from datacoolie.orchestration.execution.inline_quality import InlineQualification
+
+            if not isinstance(self._engine, PolarsEngine) or self._config.dry_run:
+                raise ConfigurationError("Inline qualification requires a Polars execution session")
+            quarantine_default = writer_admission.quarantine_default if writer_admission is not None else None
+            selection = (provider.get_inline_quality(dataflow_id, quarantine_default=quarantine_default)
+                         if quarantine_default is not None else provider.get_inline_quality(dataflow_id))
+            log_roots = tuple(session.config.output_path for session in self._session_loggers
+                              if session.config.output_path)
+            qualification = InlineQualification(
+                self._engine, platform, selection, Path(stage_root), observe_candidate,
+                protected_paths=(*provider.quality_protected_paths(), *log_roots), sink=sink,
+                writer_admission=writer_admission,
+            )
+            flow = selection.flow
+            # Local-path preflight has excluded queries and secret resolution.
+            prepared = PreparedDataFlow(metadata=flow, execution=flow.model_copy(deep=True))
+            return run_prepared_execution(
+                prepared, operation_type=ExecutionType.ETL.value, retry_handler=RetryHandler(retry_count=0),
+                preflight=lambda _flow: None,
+                log_result=self._log_dataflow_result if writer_admission else lambda _flow, _runtime: None,
+                attempt_runner=functools.partial(self._execute_etl_pipeline, inline_qualification=qualification),
+                attempt_kwargs={"save_watermark": False},
+            )
+
     def _execute_etl_pipeline(
         self,
         dataflow: DataFlow,
@@ -1378,6 +1478,7 @@ class DataCoolieDriver:
         read_range: Optional[SourceReadRange] = None,
         baseline: ReadBaseline,
         attempt: AttemptRuntimeInfo,
+        inline_qualification: InlineQualification | None = None,
     ) -> AttemptRuntimeInfo:
         """Run read → transform → write for *dataflow*.
 
@@ -1420,6 +1521,7 @@ class DataCoolieDriver:
             create_transformer_pipeline=self._create_transformer_pipeline,
             create_destination_writer=self._create_destination_writer,
             validate_watermark_storage=self._validate_watermark_storage,
+            inline_qualification=inline_qualification,
         )
 
     # ------------------------------------------------------------------

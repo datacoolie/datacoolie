@@ -10,19 +10,16 @@ from typing import Any
 import uuid
 
 from datacoolie import __version__
+from datacoolie.metadata.documents.parsers import has_quality_metadata
 
 from ..config import ProjectConfig
-from ..documents import (
-    MetadataSnapshot,
-    _identity,
-    output_suffix,
-    write_document,
-)
+from ..documents import SECTION_KEYS, canonical_json, load_snapshot, write_document
 from ..errors import ProjectError, ProjectValidationError
 from ..artifacts import declared_inventory, inventory_digest, inventory_entries, file_hashes
 from ..manifest import BUILD_ARTIFACT_TYPE, MANIFEST_FILENAME, validate_manifest
 from ..validation.metadata import validate_metadata_document
 from .functions import _resource_files, package_functions
+from .metadata import ProjectedMetadataFile
 from .planning import BuildPlan, create_build_plan
 from .publication import ProjectPublicationLock, publish_current
 from ..runners import copy_environment_runners
@@ -55,109 +52,35 @@ def _copy_files(source: Path, destination: Path) -> None:
         shutil.copy2(path, target)
 
 
-def _item_identity(section: str, item: dict[str, Any], index: int) -> str:
-    return _identity(section, item, index)
-
-
-def _preserve_documents(
-    snapshot: MetadataSnapshot,
-    resolved: dict[str, Any],
-    *,
-    output_root: Path,
-    fmt: str,
-) -> list[str]:
-    by_origin: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    used: set[tuple[str, str]] = set()
-    for section in ("connections", "dataflows", "schema_hints"):
-        for index, item in enumerate(resolved.get(section, [])):
-            key = _item_identity(section, item, index)
-            origin = snapshot.origins.get((section, key))
-            if origin is None:
-                continue
-            by_origin.setdefault(origin, {}).setdefault(section, []).append(item)
-            used.add((section, key))
-    written: list[str] = []
-    for source in snapshot.documents:
-        payload: dict[str, Any] = {
-            key: value
-            for key, value in source.payload.items()
-            if key not in source.sections
-        }
-        source_origin = by_origin.get(source.relative_path, {})
-        for section in source.sections:
-            payload[section] = source_origin.get(section, [])
-        if not payload:
-            continue
-        relative = Path(source.relative_path)
-        if fmt == "preserve":
-            target_relative = relative
-            output_format = source.format
-        else:
-            target_relative = relative.with_suffix(output_suffix(fmt))
-            output_format = fmt
-        target = output_root / target_relative
-        if target.exists() or target_relative.as_posix() in written:
-            raise ProjectError(f"Metadata output path collision: {target_relative.as_posix()}")
-        write_document(target, payload, output_format)
-        written.append(target_relative.as_posix())
-    additions: dict[str, list[dict[str, Any]]] = {}
-    for section in ("connections", "dataflows", "schema_hints"):
-        for index, item in enumerate(resolved.get(section, [])):
-            key = _item_identity(section, item, index)
-            if (section, key) not in used:
-                additions.setdefault(section, []).append(item)
-    if additions:
-        suffix = output_suffix("json" if fmt == "preserve" else fmt)
-        target_relative = Path("_generated") / f"environment{suffix}"
-        write_document(output_root / target_relative, additions, "json" if fmt == "preserve" else fmt)
-        written.append(target_relative.as_posix())
-    return written
+def _quality_projection(document: dict[str, Any], *, layout: str) -> str:
+    if layout != "preserve":
+        return canonical_json(document)
+    # Reloading a retained layout reads shards by filename. Root resources
+    # are keyed by identity, while nested arrays retain their authored order.
+    return canonical_json({
+        key: sorted(value, key=canonical_json) if key in SECTION_KEYS else value
+        for key, value in document.items()
+    })
 
 
 def _write_projection(
     environment_root: Path,
     metadata_relative: str,
-    snapshot: MetadataSnapshot,
-    resolved: dict[str, Any],
+    outputs: list[ProjectedMetadataFile],
     *,
     layout: str,
     fmt: str,
 ) -> dict[str, Any]:
     metadata_root = environment_root.joinpath(*metadata_relative.split("/"))
     metadata_root.mkdir(parents=True, exist_ok=True)
-    if layout == "single":
-        suffix = output_suffix(fmt)
-        target = metadata_root / f"metadata{suffix}"
-        write_document(target, resolved, fmt)
-        return {"path": metadata_relative, "layout": layout, "format": fmt}
-    if layout == "split":
-        suffix = output_suffix(fmt)
-        write_document(metadata_root / f"connections{suffix}", {"connections": resolved.get("connections", [])}, fmt)
-        write_document(metadata_root / f"schema_hints{suffix}", {"schema_hints": resolved.get("schema_hints", [])}, fmt)
-        # Keep project-owned top-level fields (for example ``$schema`` or a
-        # documented extension) in the one split document that carries the
-        # dataflows.  Splitting sections must not silently discard authored
-        # metadata that the aggregate/single layouts preserve.
-        dataflow_document = {
-            key: value
-            for key, value in resolved.items()
-            if key not in {"connections", "schema_hints", "dataflows"}
-        }
-        dataflow_document["dataflows"] = resolved.get("dataflows", [])
-        write_document(metadata_root / f"metadata{suffix}", dataflow_document, fmt)
-        return {"path": metadata_relative, "layout": layout, "format": fmt}
+    for output in outputs:
+        write_document(metadata_root / output.relative_path, output.document, output.format)
+    record: dict[str, Any] = {"path": metadata_relative, "layout": layout, "format": fmt}
     if layout == "preserve":
-        paths = _preserve_documents(snapshot, resolved, output_root=metadata_root, fmt=fmt)
-        return {
-            "path": metadata_relative,
-            "layout": layout,
-            "format": fmt,
-            "files": [
-                (Path(metadata_relative) / path).as_posix()
-                for path in paths
-            ],
-        }
-    raise ProjectError(f"Unsupported metadata output layout: {layout}")
+        record["files"] = [
+            (Path(metadata_relative) / output.relative_path).as_posix() for output in outputs
+        ]
+    return record
 
 
 def _publish_current(project_dir: Path, build_root: Path) -> Path:
@@ -210,7 +133,6 @@ def build_project(
     layout = plan.layout
     effective_format = plan.metadata_format
     runner_layout = plan.runner_layout
-    snapshot = plan.snapshot
     resolved_by_env = plan.resolved_by_environment
     warnings = plan.warnings
     input_digest = plan.input_digest
@@ -223,7 +145,11 @@ def build_project(
             "warnings": warnings,
             "plan": plan.preview(),
             "not_performed": [
-                "metadata-serialization-and-round-trip",
+                (
+                    "assembled-metadata-verification"
+                    if plan.quality_excel_preflight
+                    else "metadata-serialization-and-round-trip"
+                ),
                 "function-packaging",
                 "assembled-artifact-verification",
                 "artifact-publication",
@@ -265,10 +191,9 @@ def build_project(
             metadata_record = _write_projection(
                 environment_root,
                 config.metadata.path,
-                snapshot,
-                resolved,
+                plan.metadata_by_environment[environment],
                 layout=layout,
-                fmt=effective_format if effective_format != "preserve" else "preserve",
+                fmt=effective_format,
             )
             sql_records: list[dict[str, Any]] = []
             if config.sql:
@@ -279,8 +204,21 @@ def build_project(
                     sql_records.append({"path": entry.path})
             # Re-check explicit artifact:/ references against the exact
             # environment projection after resources have been copied.
+            artifact_metadata = resolved
+            artifact_snapshot = None
+            if has_quality_metadata(resolved):
+                artifact_snapshot = load_snapshot(
+                    environment_root.joinpath(*config.metadata.path.split("/"))
+                )
+                artifact_metadata = artifact_snapshot.merged()
+                if _quality_projection(artifact_metadata, layout=layout) != _quality_projection(
+                    resolved, layout=layout,
+                ):
+                    raise ProjectValidationError(
+                        f"Quality metadata changed during build serialization for environment {environment}"
+                    )
             artifact_report = validate_metadata_document(
-                resolved,
+                artifact_metadata,
                 scope=f"artifact-metadata:{environment}",
                 source=str(environment_root),
                 # Validate shorthand references against the exact SQL roots
@@ -295,6 +233,9 @@ def build_project(
                     else ()
                 ),
                 artifact_root=environment_root,
+                authored_documents=(artifact_snapshot.documents if artifact_snapshot else ()),
+                origins=(artifact_snapshot.origins if artifact_snapshot else None),
+                origin_paths=(artifact_snapshot.origin_paths if artifact_snapshot else None),
             )
             if artifact_report.errors:
                 raise ProjectValidationError(

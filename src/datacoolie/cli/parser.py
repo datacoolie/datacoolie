@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 
 from datacoolie import __version__
+from datacoolie.metadata.documents.parsers import QUALITY_SECTION_KEYS
 
 
 class CLIUsageError(Exception):
@@ -65,7 +66,10 @@ def create_parser() -> argparse.ArgumentParser:
     _common(metadata)
     metadata.add_argument("--metadata-path", type=str)
     metadata.add_argument("--env")
-    metadata.add_argument("--section", choices=("connections", "dataflows", "schema_hints"))
+    metadata.add_argument(
+        "--section",
+        choices=("connections", "dataflows", "schema_hints", *QUALITY_SECTION_KEYS),
+    )
     metadata.add_argument("--name")
     metadata.add_argument("--stage")
     metadata.add_argument("--full", action="store_true")

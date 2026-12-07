@@ -788,6 +788,70 @@ class TestRun:
 # ============================================================================
 
 
+class TestQualityPreflight:
+    @pytest.mark.parametrize("from_provider", [False, True], ids=["direct", "provider"])
+    def test_enabled_quality_stops_etl_before_source_or_writer(self, from_provider):
+        flow = DataFlow(**_dataflow().model_dump(), quality={
+            "enabled": True, "profile_ref": "profile", "policy_ref": "policy",
+        })
+        driver, _, _, watermark = _make_driver(dataflows=[flow])
+        with patch.object(driver, "_create_source_reader") as source, \
+             patch.object(driver, "_create_destination_writer") as writer:
+            kwargs = {} if from_provider else {"dataflows": [flow]}
+            result = driver.run_dataflow(**kwargs)
+
+        assert (result.total, result.failed, result.succeeded) == (1, 1, 0)
+        assert "Enabled Quality is not supported" in result.errors["df-1"]
+        source.assert_not_called()
+        writer.assert_not_called()
+        watermark.get_watermark.assert_not_called()
+        watermark.save_watermark.assert_not_called()
+
+    def test_enabled_quality_stops_replay_before_first_chunk(self):
+        flow = DataFlow(**_dataflow_with_watermark().model_dump(), quality={
+            "enabled": True, "profile_ref": "profile", "policy_ref": "policy",
+        })
+        driver, _, _, watermark = _make_driver()
+        replay = ReplayConfig(start="2025-01-01", end="2025-01-03", chunk_interval={"days": 1})
+        with patch.object(driver, "_run_single_pipeline") as pipeline, \
+             patch.object(driver, "_create_source_reader") as source, \
+             patch.object(driver, "_create_destination_writer") as writer:
+            result = driver.run_replay(flow, replay)
+
+        assert (result.total, result.failed, result.succeeded) == (1, 1, 0)
+        assert "Enabled Quality is not supported" in result.errors["df-1"]
+        pipeline.assert_not_called()
+        source.assert_not_called()
+        writer.assert_not_called()
+        watermark.get_watermark.assert_not_called()
+        watermark.save_watermark.assert_not_called()
+
+    @pytest.mark.parametrize("quality_enabled", [None, False], ids=["absent", "disabled"])
+    def test_absent_or_disabled_quality_runs_legacy_etl(self, quality_enabled):
+        flow = _dataflow()
+        if quality_enabled is False:
+            flow = DataFlow(**flow.model_dump(), quality={"enabled": False, "profile_ref": "missing"})
+        driver, _, _, _ = _make_driver()
+        reader = MagicMock()
+        reader.read.return_value = "source_df"
+        reader.get_runtime_info.return_value = SourceRuntimeInfo(rows_read=5)
+        _attach_typed_reader_result(reader)
+        transformer = MagicMock()
+        transformer.transform.return_value = "transformed_df"
+        transformer.get_runtime_info.return_value = TransformRuntimeInfo()
+        writer = MagicMock()
+        writer.get_runtime_info.return_value = DestinationRuntimeInfo(rows_written=5)
+        with patch.object(driver, "_create_source_reader", return_value=reader), \
+             patch.object(driver, "_create_transformer_pipeline", return_value=transformer), \
+             patch.object(driver, "_create_destination_writer", return_value=writer):
+            result = driver.run_dataflow(dataflows=[flow])
+
+        assert (result.total, result.failed, result.succeeded) == (1, 0, 1), result.errors
+        reader.read.assert_called_once()
+        writer.write.assert_called_once()
+        assert writer.write.call_args.args[0] == "transformed_df"
+
+
 class TestRunDataflowDryRun:
     @pytest.mark.parametrize("start,end,interval", [
         (date(2025, 1, 1), "2025-01-03", {"days": 1}),

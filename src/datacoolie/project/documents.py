@@ -5,23 +5,34 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from copy import deepcopy
 from io import BytesIO
+from itertools import chain
 import json
 from pathlib import Path
 from typing import Any, Iterable
 
+from datacoolie.core.exceptions import MetadataError
 from datacoolie.metadata.documents.parsers import (
+    QUALITY_SECTION_KEYS,
     SUPPORTED_METADATA_SUFFIXES,
+    has_quality_metadata,
     parse_json_document,
     parse_yaml_document,
     validate_document,
 )
 from datacoolie.metadata.documents.excel import parse_excel
+from datacoolie.metadata.documents.excel_quality import (
+    METADATA_SHEET,
+    QUALITY_FIELDS,
+    encode_quality_cell,
+    exceeds_excel_text_limit,
+    quality_excel_rows,
+)
 from datacoolie.utils.identity import normalize_document_workspace, normalize_workspace_id, is_usable_identifier
 
 from .errors import ProjectDependencyError, ProjectValidationError
 
 
-SECTION_KEYS = ("connections", "dataflows", "schema_hints")
+SECTION_KEYS = ("connections", "dataflows", "schema_hints", *QUALITY_SECTION_KEYS)
 _IGNORED_NAMES = {".gitkeep", ".DS_Store", "Thumbs.db"}
 _FORMAT_TO_SUFFIX = {"json": ".json", "yaml": ".yml", "excel": ".xlsx"}
 _SUFFIX_TO_FORMAT = {
@@ -72,15 +83,17 @@ def decode_bytes(raw: bytes, *, path: Path | str) -> dict[str, Any]:
         ) from exc
     try:
         if fmt == "excel":
-            document = parse_excel(raw, source_path=display)
+            parsed = parse_excel(raw, source_path=display)
         elif fmt == "yaml":
-            document = parse_yaml_document(raw.decode("utf-8"), display)
+            parsed = parse_yaml_document(raw.decode("utf-8"), display)
         else:
-            document = parse_json_document(raw.decode("utf-8"), display)
-        return validate_document(document, display)
+            parsed = parse_json_document(raw.decode("utf-8"), display)
+        return validate_document(parsed, display)
     except Exception as exc:
         if isinstance(exc, (ProjectDependencyError, ProjectValidationError)):
             raise
+        if isinstance(exc, MetadataError) and exc.details.get("quality"):
+            raise ProjectValidationError(str(exc)) from exc
         raise ProjectValidationError(f"Cannot decode metadata document: {display}") from exc
 
 
@@ -115,18 +128,32 @@ class MetadataSnapshot:
     sections: dict[str, list[dict[str, Any]]] = field(
         default_factory=lambda: {key: [] for key in SECTION_KEYS}
     )
+    section_presence: set[str] = field(default_factory=set)
+    schema_markers: list[tuple[str, Any]] = field(default_factory=list)
     origins: dict[tuple[str, str], str] = field(default_factory=dict)
+    origin_paths: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
         return not self.documents or not any(self.sections.values())
 
+    @property
+    def is_root_fragment(self) -> bool:
+        """Whether the snapshot contains only optional schema-hint sections."""
+
+        return not any(
+            section in self.section_presence
+            for section in ("connections", "dataflows", *QUALITY_SECTION_KEYS)
+        )
+
     def merged(self) -> dict[str, Any]:
         result = _copy_document(self.extras)
         for section in SECTION_KEYS:
-            if self.sections[section]:
+            if section in QUALITY_SECTION_KEYS and section not in self.section_presence:
+                continue
+            if self.sections[section] or section in self.section_presence:
                 result[section] = _copy_document(self.sections[section])
-            else:
+            elif section not in QUALITY_SECTION_KEYS:
                 result[section] = []
         return result
 
@@ -150,6 +177,19 @@ def _source_paths(root: Path) -> Iterable[Path]:
 
 
 def _identity(section: str, item: dict[str, Any], index: int) -> str:
+    if section in QUALITY_SECTION_KEYS:
+        workspace_value = item.get("workspace_id")
+        try:
+            workspace = normalize_workspace_id(workspace_value)
+        except ValueError:
+            workspace = f"<invalid:{workspace_value!r}>"
+        name_value = item.get("name")
+        name = name_value if isinstance(name_value, str) else f"<invalid:{name_value!r}>#{index}"
+        return json.dumps(
+            [workspace, name],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     if section in {"connections", "dataflows"}:
         field = "connection_id" if section == "connections" else "dataflow_id"
         explicit = item.get(field)
@@ -174,6 +214,8 @@ def load_snapshot(root: Path | str) -> MetadataSnapshot:
         raise ProjectValidationError(f"Metadata path must not be a symlink: {candidate}")
     selected = candidate.resolve()
     snapshot = MetadataSnapshot(root=selected)
+    row_origins: dict[tuple[str, int], str] = {}
+    row_locations: dict[tuple[str, int], str] = {}
     if not selected.exists():
         raise ProjectValidationError(f"Metadata path does not exist: {selected}")
     for path in _source_paths(selected):
@@ -182,8 +224,16 @@ def load_snapshot(root: Path | str) -> MetadataSnapshot:
         sections = tuple(section for section in SECTION_KEYS if section in payload)
         document = MetadataDocument(relative, format_for_path(path), _copy_document(payload), sections)
         snapshot.documents.append(document)
+        snapshot.section_presence.update(sections)
+        if "$schema" in payload:
+            snapshot.schema_markers.append((relative, payload["$schema"]))
         for key, value in payload.items():
             if key in SECTION_KEYS:
+                continue
+            if key == "$schema":
+                # Resolve marker consistency after all shards have been
+                # inspected, because Quality may live in a markerless shard.
+                snapshot.extras.setdefault(key, _copy_document(value))
                 continue
             if key in snapshot.extras and canonical_json(snapshot.extras[key]) != canonical_json(value):
                 raise ProjectValidationError(
@@ -203,20 +253,60 @@ def load_snapshot(root: Path | str) -> MetadataSnapshot:
                         f"Metadata section {section!r} item {index} must be an object: {path}"
                     )
                 copied = _copy_document(item)
+                item_index = len(snapshot.sections[section])
                 snapshot.sections[section].append(copied)
-                snapshot.origins[(section, _identity(section, copied, index))] = relative
+                row_origins[(section, item_index)] = relative
+                row_locations[(section, item_index)] = f"{relative}#/{section}/{index}"
+    quality_present = any(has_quality_metadata(document.payload) for document in snapshot.documents)
+    explicit_markers = [
+        (relative, marker)
+        for relative, marker in snapshot.schema_markers
+        if marker is not None
+    ]
+    distinct_markers = {str(marker) for _, marker in explicit_markers}
+    if quality_present:
+        from datacoolie.metadata.documents.quality import validate_quality_schema_markers
+
+        try:
+            validate_quality_schema_markers(
+                [(marker, relative) for relative, marker in snapshot.schema_markers],
+                quality_present=True,
+            )
+        except MetadataError as exc:
+            raise ProjectValidationError(str(exc)) from exc
+    elif len(distinct_markers) > 1:
+        first_path, first_marker = explicit_markers[0]
+        second_path, second_marker = next(
+            (relative, marker)
+            for relative, marker in explicit_markers[1:]
+            if marker != first_marker
+        )
+        message = (
+            f"Conflicting metadata schema markers: {first_path} declares "
+            f"{first_marker!r}; {second_path} declares {second_marker!r}"
+        )
+        if "$schema" in snapshot.extras:
+            raise ProjectValidationError(message)
     try:
         normalized = normalize_document_workspace(snapshot.sections)
     except ValueError as exc:
         raise ProjectValidationError(str(exc)) from exc
-    origins = {}
+    origins: dict[tuple[str, str], str] = {}
+    origin_paths: dict[tuple[str, str], tuple[str, ...]] = {}
     for section in SECTION_KEYS:
-        for index, (old, new) in enumerate(zip(snapshot.sections[section], normalized[section])):
-            original = snapshot.origins.get((section, _identity(section, old, index)))
-            if original is not None:
-                origins[(section, _identity(section, new, index))] = original
+        for index, new in enumerate(normalized[section]):
+            new_identity = (section, _identity(section, new, index))
+            original = row_origins.get((section, index))
+            if original is None:
+                continue
+            origins.setdefault(new_identity, original)
+            origin_paths[new_identity] = (
+                *origin_paths.get(new_identity, ()),
+                row_locations.get((section, index), original),
+            )
     snapshot.sections = normalized
     snapshot.origins = origins
+    snapshot.origin_paths = origin_paths
     return snapshot
 
 
@@ -227,6 +317,8 @@ def _json_value(value: Any) -> Any:
 
 
 def _excel_rows(section: str, values: list[dict[str, Any]]) -> tuple[list[str], list[list[Any]]]:
+    if section in QUALITY_FIELDS:
+        return quality_excel_rows(section, values)
     if section == "connections":
         rows: list[dict[str, Any]] = []
         for item in values:
@@ -239,12 +331,15 @@ def _excel_rows(section: str, values: list[dict[str, Any]]) -> tuple[list[str], 
             rows.append(row)
     elif section == "dataflows":
         rows = []
-        for item in values:
+        for row_number, item in enumerate(values, 2):
             row: dict[str, Any] = {}
             for key, value in item.items():
                 if key in {"source", "destination", "transform"}:
                     continue
-                row[key] = _json_value(value)
+                if key == "quality":
+                    row[key] = encode_quality_cell(value, dict, section, row_number, key)
+                else:
+                    row[key] = _json_value(value)
             for prefix in ("source", "destination", "transform"):
                 nested = item.get(prefix)
                 if not isinstance(nested, dict):
@@ -280,10 +375,35 @@ def _excel_rows(section: str, values: list[dict[str, Any]]) -> tuple[list[str], 
     return headers, [[row.get(header) for header in headers] for row in rows]
 
 
+def _write_excel_rows(worksheet: Any, headers: list[str], rows: list[list[Any]]) -> None:
+    from openpyxl.utils.exceptions import IllegalCharacterError
+
+    if len(headers) > 16_384 or len(rows) >= 1_048_576:
+        raise ProjectValidationError(f"Excel metadata sheet exceeds row or column limits: {worksheet.title}")
+    for row_number, values in enumerate(chain((headers,), rows), 1):
+        for column, value in enumerate(values, 1):
+            if value is None:
+                continue
+            location = f"[{worksheet.title} row {row_number}, column {headers[column - 1]}]"
+            try:
+                if isinstance(value, str) and exceeds_excel_text_limit(value):
+                    raise ProjectValidationError(f"Excel metadata text exceeds the cell limit at {location}")
+                cell = worksheet.cell(row_number, column, value)
+                if isinstance(value, str):
+                    # Store authored text literally, including leading '=' and Excel error tokens.
+                    cell.data_type = "s"
+            except (ValueError, TypeError, IllegalCharacterError) as exc:
+                raise ProjectValidationError(f"Excel metadata cell cannot be represented at {location}") from exc
+
+
 def encode_document(document: dict[str, Any], fmt: str) -> bytes:
     """Encode a section-wrapper document as JSON, YAML, or XLSX bytes."""
 
     if fmt == "json":
+        if has_quality_metadata(document):
+            from datacoolie.metadata.documents.quality_codec import dump_quality_json
+
+            return (dump_quality_json(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         return (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if fmt == "yaml":
         try:
@@ -293,6 +413,10 @@ def encode_document(document: dict[str, Any], fmt: str) -> bytes:
                 "PyYAML is required for YAML output; install datacoolie[cli]",
                 dependency="PyYAML",
             ) from exc
+        if has_quality_metadata(document):
+            from datacoolie.metadata.documents.quality_codec import dump_quality_yaml
+
+            return dump_quality_yaml(document).encode("utf-8")
         return yaml.safe_dump(document, sort_keys=False, allow_unicode=True).encode("utf-8")
     if fmt != "excel":
         raise ProjectValidationError(f"Unsupported metadata output format: {fmt}")
@@ -305,20 +429,28 @@ def encode_document(document: dict[str, Any], fmt: str) -> bytes:
         ) from exc
     workbook = openpyxl.Workbook()
     workbook.remove(workbook.active)
-    for section in SECTION_KEYS:
-        values = document.get(section)
-        if not isinstance(values, list):
-            continue
-        worksheet = workbook.create_sheet(section)
-        headers, rows = _excel_rows(section, values)
-        worksheet.append(headers)
-        for row in rows:
-            worksheet.append(row)
-    if not workbook.sheetnames:
-        workbook.create_sheet("connections").append(["name", "connection_type"])
-    output = BytesIO()
-    workbook.save(output)
-    return output.getvalue()
+    try:
+        for section in SECTION_KEYS:
+            values = document.get(section)
+            if not isinstance(values, list):
+                continue
+            worksheet = workbook.create_sheet(section)
+            headers, rows = _excel_rows(section, values)
+            _write_excel_rows(worksheet, headers, rows)
+        if not workbook.sheetnames:
+            workbook.create_sheet("connections").append(["name", "connection_type"])
+        if "$schema" in document:
+            marker = document["$schema"]
+            if not isinstance(marker, str) or not marker.strip():
+                raise ProjectValidationError("Excel metadata requires a nonblank $schema string")
+            _write_excel_rows(workbook.create_sheet(METADATA_SHEET), ["key", "value"], [["$schema", marker]])
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+    except MetadataError as exc:
+        raise ProjectValidationError(str(exc)) from exc
+    finally:
+        workbook.close()
 
 
 def check_output_format(fmt: str) -> None:
@@ -358,8 +490,24 @@ def write_document(path: Path, document: dict[str, Any], fmt: str) -> None:
         raise ProjectValidationError(f"Cannot write metadata document: {path}") from exc
 
 
-def canonical_json(value: Any) -> str:
+def canonical_json(value: Any, *, preserve_nulls: bool = False) -> str:
+    if preserve_nulls or has_quality_metadata(value) or _contains_decimal(value):
+        from datacoolie.metadata.documents.quality_codec import dump_quality_json
+
+        return dump_quality_json(value, sort_keys=True, separators=(",", ":"))
     return json.dumps(_semantic_value(value), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _contains_decimal(value: Any) -> bool:
+    from decimal import Decimal
+
+    if isinstance(value, Decimal):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_decimal(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_decimal(item) for item in value)
+    return False
 
 
 def _semantic_value(value: Any) -> Any:

@@ -6,7 +6,7 @@ import copy
 import logging
 from dataclasses import fields
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from datacoolie.core.constants import DataFlowStatus, ExecutionType, Format
 from datacoolie.core.exceptions import PipelineError
@@ -27,6 +27,9 @@ from datacoolie.utils.time import utc_now
 from datacoolie.watermark.base import BaseWatermarkManager, WatermarkSerializer
 from datacoolie.watermark.contracts import WatermarkLoadStatus, WatermarkSaveStatus
 from datacoolie.watermark.runtime import WatermarkRuntimeInfo
+
+if TYPE_CHECKING:
+    from datacoolie.orchestration.execution.inline_quality import InlineQualification
 
 logger = get_logger(__name__)
 
@@ -164,8 +167,19 @@ def execute_etl_pipeline(
     watermark_manager: BaseWatermarkManager | None, job_id: str,
     create_source_reader: Callable, create_transformer_pipeline: Callable,
     create_destination_writer: Callable, validate_watermark_storage: Callable,
+    inline_qualification: InlineQualification | None = None,
 ) -> AttemptRuntimeInfo:
     """Populate the lifecycle-owned attempt and return that same observation."""
+    enabled = dataflow.quality is not None and dataflow.quality.enabled
+    if enabled and inline_qualification is None:
+        raise ConfigurationError("Enabled Quality is not supported for execution yet")
+    if inline_qualification is not None and (
+        not enabled or save_watermark or dataflow.source.has_watermark_state
+        or dataflow.destination.replace_by_watermark or read_range is not None
+        or watermark_start is not None or watermark_end is not None
+        or watermark_start_operator is not None or watermark_end_operator is not None
+    ):
+        raise ConfigurationError("Inline qualification requires a full pinned read without watermark state")
     state = WatermarkRuntimeInfo(
         save_status=WatermarkSaveStatus.NOT_ATTEMPTED if save_watermark and watermark_manager
         else WatermarkSaveStatus.NOT_REQUESTED,
@@ -277,6 +291,8 @@ def execute_etl_pipeline(
         active = None
         window = map_watermark_window(window, column_mapping=pipeline.get_column_mapping(),
                                       output_columns=pipeline.get_output_columns())
+        if inline_qualification is not None:
+            return inline_qualification.complete(frame, dataflow, dataflow_run_id, attempt, job_id)
         writer = create_destination_writer(dataflow.destination.connection.format)
         _require_callable_contract(writer, "destination writer", ("write",))
         active, component = "destination", writer

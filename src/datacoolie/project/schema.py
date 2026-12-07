@@ -156,7 +156,7 @@ def resolve_metadata_schema(
     *,
     marker: str | None = None,
 ) -> ResolvedMetadataSchema:
-    """Select the greatest compatible schema version and load its document.
+    """Load an exact compatible schema, or the greatest compatible version.
 
     A stable framework release only considers stable schema entries.  A
     prerelease can select an explicitly matching prerelease contract but never
@@ -176,6 +176,14 @@ def resolve_metadata_schema(
             f"No metadata schema is compatible with DataCoolie {target}"
         )
     descriptor = max(candidates, key=lambda item: item.parsed_version)
+    if marker not in (None, LATEST_SCHEMA_URL):
+        pinned = next((item for item in candidates if item.public_url == marker), None)
+        if pinned is None:
+            raise MetadataSchemaError(
+                f"Metadata declares $schema {marker!r}, which is unavailable for "
+                f"DataCoolie {target}; latest compatible schema is {descriptor.public_url!r}"
+            )
+        descriptor = pinned
     raw = _read_resource(descriptor.resource_path)
     actual_hash = hashlib.sha256(raw).hexdigest()
     if actual_hash != descriptor.sha256:
@@ -200,11 +208,6 @@ def resolve_metadata_schema(
     if document.get("$id") != descriptor.public_url:
         raise MetadataSchemaError(
             f"Metadata schema {descriptor.version} has an inconsistent $id"
-        )
-    if marker is not None and marker not in {descriptor.public_url, LATEST_SCHEMA_URL}:
-        raise MetadataSchemaError(
-            f"Metadata declares $schema {marker!r}, but DataCoolie {target} resolves "
-            f"schema {descriptor.public_url!r}"
         )
     return ResolvedMetadataSchema(
         descriptor=descriptor,
