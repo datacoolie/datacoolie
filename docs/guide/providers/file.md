@@ -137,6 +137,8 @@ column of a Quality sheet, use a JSON string such as `"sales"`, `null` for
 explicit null, or a blank cell to omit the field. A header-only Quality
 sheet represents `[]`. Omit the sheet to leave the section absent.
 Use literal cells for all Quality fields and keep each JSON value in one cell.
+Use a literal `quality` column header on `dataflows` sheets. A populated
+column with a formula header and no cached label produces a validation error.
 
 To pin the metadata schema, use a sheet named `_metadata` with headers
 `key` and `value` and one row containing `$schema` and the versioned schema

@@ -789,29 +789,34 @@ class TestRun:
 
 
 class TestQualityPreflight:
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry-run"])
     @pytest.mark.parametrize("from_provider", [False, True], ids=["direct", "provider"])
-    def test_enabled_quality_stops_etl_before_source_or_writer(self, from_provider):
+    def test_enabled_quality_stops_etl_before_source_or_writer(self, from_provider, dry_run):
         flow = DataFlow(**_dataflow().model_dump(), quality={
             "enabled": True, "profile_ref": "profile", "policy_ref": "policy",
         })
-        driver, _, _, watermark = _make_driver(dataflows=[flow])
+        flow.source.query = "missing.sql"
+        driver, _, _, watermark = _make_driver(dataflows=[flow], config=DataCoolieRunConfig(dry_run=dry_run))
         with patch.object(driver, "_create_source_reader") as source, \
-             patch.object(driver, "_create_destination_writer") as writer:
+             patch.object(driver, "_create_destination_writer") as writer, \
+             patch.object(driver, "_resolve_secrets_for_connection") as secrets:
             kwargs = {} if from_provider else {"dataflows": [flow]}
             result = driver.run_dataflow(**kwargs)
 
         assert (result.total, result.failed, result.succeeded) == (1, 1, 0)
-        assert "Enabled Quality is not supported" in result.errors["df-1"]
+        assert "Enabled Quality is not supported for standard ETL" in result.errors["df-1"]
         source.assert_not_called()
         writer.assert_not_called()
+        secrets.assert_not_called()
         watermark.get_watermark.assert_not_called()
         watermark.save_watermark.assert_not_called()
 
-    def test_enabled_quality_stops_replay_before_first_chunk(self):
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry-run"])
+    def test_enabled_quality_stops_replay_before_first_chunk(self, dry_run):
         flow = DataFlow(**_dataflow_with_watermark().model_dump(), quality={
             "enabled": True, "profile_ref": "profile", "policy_ref": "policy",
         })
-        driver, _, _, watermark = _make_driver()
+        driver, _, _, watermark = _make_driver(config=DataCoolieRunConfig(dry_run=dry_run))
         replay = ReplayConfig(start="2025-01-01", end="2025-01-03", chunk_interval={"days": 1})
         with patch.object(driver, "_run_single_pipeline") as pipeline, \
              patch.object(driver, "_create_source_reader") as source, \
@@ -819,7 +824,7 @@ class TestQualityPreflight:
             result = driver.run_replay(flow, replay)
 
         assert (result.total, result.failed, result.succeeded) == (1, 1, 0)
-        assert "Enabled Quality is not supported" in result.errors["df-1"]
+        assert "Enabled Quality is not supported for replay" in result.errors["df-1"]
         pipeline.assert_not_called()
         source.assert_not_called()
         writer.assert_not_called()

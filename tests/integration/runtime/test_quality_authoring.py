@@ -392,7 +392,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from datacoolie.core.models.run_config import ReplayConfig
+from datacoolie.core.models.run_config import DataCoolieRunConfig, ReplayConfig
 from datacoolie.engines.polars_engine import PolarsEngine
 from datacoolie.metadata.file_provider import FileProvider
 from datacoolie.orchestration.driver import DataCoolieDriver
@@ -404,27 +404,30 @@ document = decode_file(Path(root) / workbook)
 assert document['$schema'] == marker
 assert all(flow['quality']['enabled'] is True for flow in document['dataflows'])
 platform = LocalPlatform()
-provider = FileProvider(metadata_base_path=root, platform=platform)
-engine = PolarsEngine(platform=platform)
-with provider, DataCoolieDriver(engine=engine, metadata_provider=provider,
-                              state_base_path=str(Path.cwd() / 'state')) as driver:
-    flow = provider.get_dataflow_by_id('flow-a')
-    assert flow.quality.enabled is True
-    assert provider._data['quality_assessments'] == []
-    assert provider._data['quality_policies'][0]['row_groups'][0]['acceptance']['max_invalid_row_rate'] == Decimal(rate)
-    replay = ReplayConfig(start='2025-01-01', end='2025-01-03', chunk_column='id', chunk_interval={'days': 1})
-    with (patch.object(driver, '_create_source_reader') as source,
-          patch.object(driver, '_create_destination_writer') as writer,
-          patch.object(driver, '_run_single_pipeline') as pipeline):
-        etl = driver.run_dataflow()
-        replay_result = driver.run_replay(flow, replay)
-        source.assert_not_called()
-        writer.assert_not_called()
-        pipeline.assert_not_called()
-    assert (etl.total, etl.failed, etl.succeeded) == (2, 2, 0), etl.errors
-    assert (replay_result.total, replay_result.failed, replay_result.succeeded) == (1, 1, 0), replay_result.errors
-    for result in (etl, replay_result):
-        assert 'Enabled Quality is not supported' in result.errors['flow-a'], result.errors
+for dry_run in (False, True):
+    provider = FileProvider(metadata_base_path=root, platform=platform)
+    engine = PolarsEngine(platform=platform)
+    with provider, DataCoolieDriver(engine=engine, metadata_provider=provider,
+                                  config=DataCoolieRunConfig(dry_run=dry_run),
+                                  state_base_path=str(Path.cwd() / 'state')) as driver:
+        flow = provider.get_dataflow_by_id('flow-a')
+        assert flow.quality.enabled is True
+        assert provider._data['quality_assessments'] == []
+        policy = provider._data['quality_policies'][0]
+        assert policy['row_groups'][0]['acceptance']['max_invalid_row_rate'] == Decimal(rate)
+        replay = ReplayConfig(start='2025-01-01', end='2025-01-03', chunk_column='id', chunk_interval={'days': 1})
+        with (patch.object(driver, '_create_source_reader') as source,
+              patch.object(driver, '_create_destination_writer') as writer,
+              patch.object(driver, '_run_single_pipeline') as pipeline):
+            etl = driver.run_dataflow()
+            replay_result = driver.run_replay(flow, replay)
+            source.assert_not_called()
+            writer.assert_not_called()
+            pipeline.assert_not_called()
+        assert (etl.total, etl.failed, etl.succeeded) == (2, 2, 0), etl.errors
+        assert (replay_result.total, replay_result.failed, replay_result.succeeded) == (1, 1, 0), replay_result.errors
+        assert 'Enabled Quality is not supported for standard ETL' in etl.errors['flow-a'], etl.errors
+        assert 'Enabled Quality is not supported for replay' in replay_result.errors['flow-a'], replay_result.errors
 """
 
 

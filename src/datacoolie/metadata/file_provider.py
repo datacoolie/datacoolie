@@ -535,13 +535,8 @@ class FileProvider(BaseMetadataProvider):
             if not path.lower().endswith(supported):
                 continue
             relative = self._metadata_relative_path(path)
-            if relative and any(
-                part.casefold() == "environments"
-                for part in relative.replace("\\", "/").split("/")
-            ):
-                # Project environment overlays are resolved by Project before
-                # the provider receives a selected immutable artifact. A raw
-                # FileProvider never recursively imports environment trees.
+            if relative and relative.replace("\\", "/").casefold().startswith("environments/"):
+                # Project owns the conventional overlay directory at the metadata root.
                 continue
             if path in overlay_paths or (
                 relative is not None and relative in overlay_relative_paths

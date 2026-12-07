@@ -152,6 +152,47 @@ def _quality_config(*, include_assessment: bool = False) -> Dict[str, Any]:
 
 
 class TestFileProviderInit:
+    def test_recursively_loads_nested_environments_without_loading_root_overlay(self, tmp_path: Path) -> None:
+        nested = tmp_path / "domain" / "environments"
+        nested.mkdir(parents=True)
+        _write_json_config(nested, {"connections": MINIMAL_CONFIG["connections"]}, "connections.json")
+        _write_json_config(tmp_path, {"dataflows": MINIMAL_CONFIG["dataflows"]}, "dataflows.json")
+        overlays = tmp_path / "environments"
+        overlays.mkdir()
+        # The root overlay is excluded while the nested shard supplies the flow's connections.
+        (overlays / "prod.json").write_text("not a runtime metadata document", encoding="utf-8")
+
+        with FileProvider(metadata_base_path=str(tmp_path), platform=LocalPlatform()) as provider:
+            flow = provider.get_dataflow_by_id("df-1")
+            assert flow.source.connection.connection_id == "c-1"
+            assert flow.destination.connection.connection_id == "c-2"
+
+    @pytest.mark.parametrize("layout", ["combined", "binding-shard"])
+    def test_xlsx_uncached_formula_header_cannot_hide_enabled_quality(
+        self, tmp_path: Path, layout: str,
+    ) -> None:
+        from io import BytesIO
+
+        from openpyxl import load_workbook
+
+        document = _quality_config()
+        if layout == "binding-shard":
+            _write_json_config(tmp_path, {key: value for key, value in document.items() if key != "dataflows"})
+            document = {"dataflows": document["dataflows"]}
+        workbook = load_workbook(BytesIO(encode_document(document, "excel")))
+        sheet = workbook["dataflows"]
+        header = next(cell for cell in sheet[1] if cell.value == "quality")
+        column = header.column
+        header.value = '="quality"'
+        path = tmp_path / "flows.xlsx"
+        workbook.save(path)
+        workbook.close()
+
+        provider = FileProvider(metadata_base_path=str(tmp_path), platform=LocalPlatform())
+        with pytest.raises(MetadataError, match=rf"dataflows row 1, column {column}.*formulas"):
+            with provider:
+                provider.get_dataflows()
+
     """Configuration loading and parsing."""
 
     def test_quality_file_replaces_only_present_sections(self, tmp_path: Path) -> None:
