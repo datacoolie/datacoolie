@@ -11,11 +11,12 @@ import sys
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from datacoolie.core.exceptions import DataCoolieError
+from datacoolie.core.exceptions import ConfigurationError, DataCoolieError
 from datacoolie.core.models.quality import QualityTarget
-from datacoolie.engines._polars.quality_stage import qualification_snapshot
+from datacoolie.engines.contracts.quality import QualityCapability
 from datacoolie.metadata import FileProvider, MetadataProviderStartupContext
 from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
 from datacoolie.orchestration.execution._inline_branches import branch_evidence
@@ -33,9 +34,32 @@ from datacoolie.quality.results._wire import WIRE_CODE, utc
 from datacoolie.utils.identity import normalize_workspace_id
 from datacoolie.utils.time import utc_now
 
+if TYPE_CHECKING:
+    from datacoolie.engines.base import BaseEngine
+    from datacoolie.platforms.base import BasePlatform
+
 
 _STATE_ERRORS = (OSError, ValueError, KeyError, TypeError, PartConflict)
 _WORKER_MODULE = "datacoolie.orchestration.inline_runner"
+
+
+def _local_engine(platform: BasePlatform | None = None) -> BaseEngine:
+    try:
+        from datacoolie.engines.polars_engine import PolarsEngine
+    except ImportError as exc:
+        raise ConfigurationError("Inline Quality requires the local Polars adapter",
+                                 details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"}) from exc
+
+    return PolarsEngine(platform=platform)
+
+
+def _require_inline_c2(engine: BaseEngine, *, routed: bool = False) -> None:
+    required = {QualityCapability.EVALUATION, QualityCapability.INLINE_C2}
+    if routed:
+        required.add(QualityCapability.ROW_ROUTING)
+    if not required.issubset(engine.quality_capabilities()):
+        raise ConfigurationError("Inline C2 engine capabilities are unavailable",
+                                 details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"})
 
 
 class _FrozenFileProvider(FileProvider):
@@ -55,17 +79,18 @@ def provision(
     fresh_targets: bool = False, quarantine_target: Path | None = None, quarantine_default: QualityTarget | None = None,
 ) -> str:
     """Provision known unassigned targets and return the ID to pin in deployment configuration."""
-    from deltalake import DeltaTable
-
     require_native_writer()
+    engine = _local_engine()
+    _require_inline_c2(engine)
+    storage = engine.inline_quality_storage()
     targets = (target,) if quarantine_target is None else (target, quarantine_target)
     check_quality_isolation(targets, (root,))
     if quarantine_default is not None and quarantine_target is None:
         raise ValueError("A quarantine default requires a paired deployment")
-    snapshot = qualification_snapshot(DeltaTable, target)
+    snapshot = storage.inspect_delta_snapshot(target).ledger_identity
     quarantine = None
     if quarantine_target is not None:
-        other = qualification_snapshot(DeltaTable, quarantine_target)
+        other = storage.inspect_delta_snapshot(quarantine_target).ledger_identity
         if snapshot[3] == other[3]:
             raise ValueError("Inline quarantine and main must have distinct Delta table identities")
         quarantine = target_settings(quarantine_target, other[3])
@@ -82,20 +107,20 @@ def _acknowledged_versions(final: dict) -> dict:
 
 
 def _prior_outcome(deployment: Deployment, directory: Path, metadata_hash: str) -> dict:
-    from deltalake import DeltaTable
-    from deltalake.exceptions import DeltaError
-
     try:
         claim = read_record(directory / "claim.json")
         if claim["metadata_sha256"] != metadata_hash:
             return {"disposition": "BATCH_CONFLICT"}
         final = completed(directory, deployment.state_id)
-        for name, version in _acknowledged_versions(final).items():
-            binding = deployment.target_bindings[name]
-            target = DeltaTable(binding["target"], without_files=True)
-            if target.metadata().id != binding["table_id"] or target.version() < version:
-                return {"disposition": "RECONCILE_REQUIRED"}
-    except (*_STATE_ERRORS, DeltaError):
+        acknowledged = _acknowledged_versions(final)
+        if acknowledged:
+            engine = _local_engine()
+            for name, version in acknowledged.items():
+                binding = deployment.target_bindings[name]
+                table_id, head_version = engine.quality_delta_table_head(Path(binding["target"]))
+                if table_id != binding["table_id"] or head_version < version:
+                    return {"disposition": "RECONCILE_REQUIRED"}
+    except (*_STATE_ERRORS, DataCoolieError):
         return {"disposition": "RECONCILE_REQUIRED"}
     return _submission_outcome(directory, final, "ALREADY_FINAL")
 
@@ -167,17 +192,18 @@ def submit(
             for branch, version in _acknowledged_versions(final).items():
                 highest_ack[branch] = max(highest_ack.get(branch, 0), version)
 
-        from deltalake import DeltaTable
-
         require_native_writer()
+        engine = _local_engine()
+        _require_inline_c2(engine)
+        storage = engine.inline_quality_storage()
         snapshots = {}
         for branch, binding in deployment.target_bindings.items():
             if target_settings(Path(binding["target"]), binding["table_id"]) != binding:
                 raise OSError("Inline Delta target identity changed")
-            snapshot = qualification_snapshot(DeltaTable, Path(binding["target"]))
+            snapshot = storage.inspect_delta_snapshot(Path(binding["target"])).ledger_identity
             if snapshot[3] != binding["table_id"] or snapshot[4] < highest_ack.get(branch, 0):
                 raise OSError("Inline Delta table identity changed")
-            snapshots[branch] = list(snapshot[:5])
+            snapshots[branch] = list(snapshot)
         claim = {
             "version": deployment.settings["version"], "state_id": state_id, "batch_key": key,
             "invocation_id": uuid4().hex, "metadata_sha256": metadata_hash, "target_snapshot": snapshots["main"],
@@ -263,7 +289,6 @@ def _worker(
     recovery_root: Path | None,
 ) -> None:
     from datacoolie.core.models.run_config import DataCoolieRunConfig
-    from datacoolie.engines.polars_engine import PolarsEngine
     from datacoolie.orchestration import DataCoolieDriver
     from datacoolie.platforms.local_platform import LocalPlatform
 
@@ -283,6 +308,7 @@ def _worker(
     record(directory / "started.json", {"worker_id": uuid4().hex, "invocation_id": claim["invocation_id"]})
     ext4_directory(stage)
     platform = LocalPlatform()
+    engine = _local_engine(platform)
     provider = _FrozenFileProvider(metadata, contents, platform)
     log_base_path = str(log_root) if log_root is not None else None
     if log_base_path is not None:
@@ -298,6 +324,7 @@ def _worker(
     if paired != (selected_action == "quarantine"):
         raise ValueError("Inline quarantine requires its own paired deployment")
     routed = selected_action in ("reject_rows", "quarantine")
+    _require_inline_c2(engine, routed=routed)
     source_path = local_quality_path(platform, selection.flow.source.path)
     if log_root is not None:
         check_quality_isolation((log_root,), (source_path,))
@@ -309,7 +336,7 @@ def _worker(
     roots = root_evidence(sink) if sink is not None else None
     has_delivery_projection = routed or sink is not None
     with DataCoolieDriver(
-        engine=PolarsEngine(platform=platform), platform=platform, metadata_provider=provider,
+        engine=engine, platform=platform, metadata_provider=provider,
         config=DataCoolieRunConfig(retry_count=0), log_base_path=log_base_path,
     ) as driver:
         admission = InlineWriterAdmission(deployment, directory, descriptors, claim, driver._create_destination_writer)

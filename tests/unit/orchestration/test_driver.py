@@ -789,6 +789,22 @@ class TestRun:
 
 
 class TestQualityPreflight:
+    def test_enabled_quality_pipeline_guard_precedes_source_factory(self):
+        from datacoolie.orchestration.execution.pipeline import execute_etl_pipeline
+
+        flow = DataFlow(**_dataflow().model_dump(), quality={
+            "enabled": True, "profile_ref": "profile", "policy_ref": "policy",
+        })
+        forbidden = MagicMock()
+        with pytest.raises(ConfigurationError, match="Enabled Quality is not supported"):
+            execute_etl_pipeline(
+                flow, "run", baseline=None, attempt=None, column_name_mode="lower", watermark_start=None,
+                watermark_end=None, save_watermark=False, watermark_manager=None, job_id="job",
+                create_source_reader=forbidden, create_transformer_pipeline=forbidden,
+                create_destination_writer=forbidden, validate_watermark_storage=forbidden,
+            )
+        forbidden.assert_not_called()
+
     @pytest.mark.parametrize("from_provider", [False, True], ids=["direct", "provider"])
     def test_enabled_quality_stops_etl_before_source_or_writer(self, from_provider):
         flow = DataFlow(**_dataflow().model_dump(), quality={

@@ -51,16 +51,16 @@ def qualification_snapshot(delta_table: type, path: Path, *, version: int | None
 @contextmanager
 def stage_candidate(frame: pl.LazyFrame, root: Path):
     """Materialize once and keep the read handle alive for its consumers."""
-    normalized = normalize_output_frame(frame, "delta")
-    schema = normalized.collect_schema()
     with TemporaryDirectory(prefix="inline-", dir=root) as owned_directory:
         path = Path(owned_directory) / "candidate.parquet"
-        normalized.head(MAX_ROWS + 1).sink_parquet(path, engine="streaming")
-        if path.stat().st_size > MAX_BYTES:
-            raise EngineError("Quality candidate exceeds the stage size limit",
-                              details={"reason_code": "INLINE_STAGE_SIZE"})
-        path.chmod(0o400)
         try:
+            normalized = normalize_output_frame(frame, "delta")
+            schema = normalized.collect_schema()
+            normalized.head(MAX_ROWS + 1).sink_parquet(path, engine="streaming")
+            if path.stat().st_size > MAX_BYTES:
+                raise EngineError("Quality candidate exceeds the stage size limit",
+                                  details={"reason_code": "INLINE_STAGE_SIZE"})
+            path.chmod(0o400)
             candidate = pl.scan_parquet(path)
             if candidate.collect_schema() != schema:
                 raise EngineError("Quality stage changed the candidate schema",
@@ -69,6 +69,10 @@ def stage_candidate(frame: pl.LazyFrame, root: Path):
             if count > MAX_ROWS:
                 raise EngineError("Quality candidate exceeds the stage row limit",
                                   details={"reason_code": "INLINE_STAGE_ROWS"})
+        except pl.exceptions.PolarsError as exc:
+            raise EngineError("Inline candidate staging failed",
+                              details={"reason_code": "INLINE_CANDIDATE_ERROR"}) from exc
+        try:
             yield candidate, count
         finally:
             path.chmod(0o600)

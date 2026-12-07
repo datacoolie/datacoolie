@@ -27,6 +27,13 @@ import polars as pl
 if TYPE_CHECKING:
     from datacoolie.core.models.quality import QualityPolicy, QualityProfile
     from datacoolie.engines._polars.quality_snapshot import AssessedSnapshot
+    from datacoolie.engines.contracts.quality import (
+        InlineQualityStorage,
+        QualityCapability,
+        QualityEvaluation,
+        QualityMode,
+        QualityRowSplit,
+    )
 
 from datacoolie.core.constants import Format
 from datacoolie.core.exceptions import EngineError
@@ -155,6 +162,8 @@ class PolarsEngine(BaseEngine["pl.LazyFrame"]):
         self._maintenance_deployment = maintenance_deployment
         self._sql_context = sql_context if sql_context is not None else pl.SQLContext()
         self._sql_context_lock = RLock()
+        self._quality_adapter_lock = RLock()
+        self._quality_adapter = None
         self._relation_registry = PolarsRelationRegistry()
         self._sql_resolver = PolarsSqlResolver(dialect=sql_dialect)
 
@@ -566,9 +575,47 @@ class PolarsEngine(BaseEngine["pl.LazyFrame"]):
         self, path: Path, version: int, profile: QualityProfile, policy: QualityPolicy,
     ) -> AssessedSnapshot:
         """Evaluate Quality on one retained, local Delta snapshot."""
+        from datacoolie.engines.contracts.quality import QualityCapability
+
+        if QualityCapability.PINNED_DELTA_SNAPSHOT not in self.quality_capabilities():
+            raise self._unsupported_quality(QualityCapability.PINNED_DELTA_SNAPSHOT)
         from datacoolie.engines._polars.quality_snapshot import assess_snapshot
 
-        return assess_snapshot(self.delta, path, version, profile, policy)
+        return assess_snapshot(self.delta, path, version, profile, policy, self.evaluate_quality)
+
+    def _quality_contract_adapter(self):
+        """Lazily build the optional Quality adapter without importing delta-rs."""
+        if self._quality_adapter is None:
+            with self._quality_adapter_lock:
+                if self._quality_adapter is None:
+                    from datacoolie.engines._polars.quality_contract import PolarsQualityAdapter
+
+                    self._quality_adapter = PolarsQualityAdapter(self)
+        return self._quality_adapter
+
+    def quality_capabilities(self) -> frozenset[QualityCapability]:
+        return self._quality_contract_adapter().capabilities()
+
+    def evaluate_quality(
+        self,
+        frame: pl.LazyFrame,
+        profile: QualityProfile,
+        policy: QualityPolicy,
+        *,
+        mode: QualityMode,
+    ) -> QualityEvaluation:
+        return self._quality_contract_adapter().evaluate(frame, profile, policy, mode=mode)
+
+    def route_quality_rows(
+        self, frame: pl.LazyFrame, evaluation: QualityEvaluation,
+    ) -> QualityRowSplit[pl.LazyFrame]:
+        return self._quality_contract_adapter().route(frame, evaluation)
+
+    def inline_quality_storage(self) -> InlineQualityStorage[pl.LazyFrame]:
+        return self._quality_contract_adapter().storage()
+
+    def quality_delta_table_head(self, path: Path) -> tuple[str, int]:
+        return self._quality_contract_adapter().delta_table_head(path)
 
     def read_path(
         self,

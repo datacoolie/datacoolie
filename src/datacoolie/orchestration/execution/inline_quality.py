@@ -5,21 +5,18 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Generic, Literal, TypeVar
 from uuid import uuid4
-
-import polars as pl
 
 from datacoolie.core.constants import DataFlowStatus
 from datacoolie.core.exceptions import ConfigurationError, DataCoolieError
 from datacoolie.core.models.dataflow import DataFlow
-from datacoolie.engines._polars.quality import evaluate_quality, route_rows
-from datacoolie.engines._polars.quality_stage import qualification_snapshot, stage_candidate
-from datacoolie.engines.polars_engine import PolarsEngine
+from datacoolie.engines.contracts.quality import QualityCapability
 from datacoolie.metadata.documents.quality import ResolvedInlineQuality
 from datacoolie.orchestration.execution._quality_paths import check_quality_isolation, local_quality_path
 from datacoolie.orchestration.execution.runtime import AttemptRuntimeInfo
 from datacoolie.platforms.local_platform import LocalPlatform
+from datacoolie.quality.execution import evaluate_inline
 from datacoolie.quality.results import ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
 from datacoolie.quality.results._records import ReceiptRecord
 from datacoolie.quality.results._wire import WIRE_CODE
@@ -27,7 +24,10 @@ from datacoolie.quality.results.jsonl import JsonlResultSink
 from datacoolie.utils.time import utc_now
 
 if TYPE_CHECKING:
+    from datacoolie.engines.base import BaseEngine
     from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
+
+DF = TypeVar("DF")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,20 +54,20 @@ def _reject(code: str) -> ConfigurationError:
     return ConfigurationError("Inline Quality qualification refused", details={"reason_code": code})
 
 
-class InlineQualification:
+class InlineQualification(Generic[DF]):
     """Own one attempt's staged frame through its Inline handoff."""
 
     def __init__(
         self,
-        engine: PolarsEngine,
+        engine: BaseEngine[DF],
         platform: LocalPlatform,
         selection: ResolvedInlineQuality,
         stage_root: Path,
-        observe_candidate: Callable[[pl.LazyFrame], None] | None,
+        observe_candidate: Callable[[DF], None] | None,
         *,
         protected_paths: tuple[str, ...],
         sink: JsonlResultSink | None,
-        writer_admission: InlineWriterAdmission | None = None,
+        writer_admission: InlineWriterAdmission[DF] | None = None,
     ) -> None:
         self.engine = engine
         self.binding = selection.binding
@@ -81,6 +81,12 @@ class InlineQualification:
                 or flow.quality.strategy not in (None, "stage")):
             raise _reject("INLINE_POLICY_UNSUPPORTED")
         self.action = action.action
+        required = {QualityCapability.EVALUATION, QualityCapability.INLINE_C2}
+        if self.action in ("reject_rows", "quarantine"):
+            required.add(QualityCapability.ROW_ROUTING)
+        if not required.issubset(engine.quality_capabilities()):
+            raise _reject("QUALITY_ENGINE_UNSUPPORTED")
+        self.storage = engine.inline_quality_storage()
         source, destination, transform = flow.source, flow.destination, flow.transform
         if any(endpoint.connection.format != "delta" or endpoint.connection.connection_type != "lakehouse"
                or endpoint.namespace or endpoint.connection.secrets_ref for endpoint in (source, destination)):
@@ -131,8 +137,8 @@ class InlineQualification:
             outputs += (sink.root, sink.recovery_root)
         check_quality_isolation(outputs, (self.source, self.target, *protected))
         self.source_version = version
-        self.source_identity = qualification_snapshot(engine.delta, self.source, version=version)
-        self.target_identity = qualification_snapshot(engine.delta, self.target)
+        self.source_identity = self.storage.inspect_delta_snapshot(self.source, version=version)
+        self.target_identity = self.storage.inspect_delta_snapshot(self.target)
         self.sink = sink
         self.observe_candidate = observe_candidate
         self.writer_admission = writer_admission
@@ -145,7 +151,7 @@ class InlineQualification:
         self.started_at = utc_now()
 
     def complete(
-        self, frame: pl.LazyFrame, flow: DataFlow, dataflow_run_id: str, attempt: AttemptRuntimeInfo, job_id: str,
+        self, frame: DF, flow: DataFlow, dataflow_run_id: str, attempt: AttemptRuntimeInfo, job_id: str,
     ) -> AttemptRuntimeInfo:
         binding = self.binding
         connection = flow.destination.connection
@@ -167,25 +173,26 @@ class InlineQualification:
         counts = InlineRowCounts() if self.action in ("reject_rows", "quarantine") else None
         all_rejected = False
         try:
-            with stage_candidate(frame, self.stage_root) as (candidate, count):
-                if self.source_identity != qualification_snapshot(self.engine.delta, self.source, version=self.source_version):
+            with self.storage.stage_candidate(frame, self.stage_root) as (candidate, count):
+                if self.source_identity != self.storage.inspect_delta_snapshot(self.source, version=self.source_version):
                     raise _reject("INLINE_SOURCE_CHANGED")
-                evaluation = evaluate_quality(candidate, binding.profile, binding.policy, mode="inline")
+                evaluation, policy_allows = evaluate_inline(self.engine, candidate, binding.profile, binding.policy)
                 facts = evaluation.facts
                 writer_frame = candidate
                 rejected_frame = None
                 if counts is not None:
                     counts = InlineRowCounts(candidate_rows=count, discarded_rows=0)
                     if count:
-                        writer_frame, rejected_frame, kept = route_rows(candidate, count, evaluation)
+                        split = self.engine.route_quality_rows(candidate, evaluation)
+                        writer_frame, rejected_frame, kept = split.accepted, split.rejected, split.accepted_rows
                         counts = InlineRowCounts(count, kept, count - kept, 0)
                         requested = "ALLOWED"
-                elif facts.overall_verdict == "PASS" or (facts.overall_verdict == "FAIL" and self.action == "observe"):
+                elif policy_allows:
                     requested = "ALLOWED"
                 if count == 0:
                     error_code = "INLINE_EMPTY_CANDIDATE"
                 elif requested == "ALLOWED":
-                    if self.target_identity != qualification_snapshot(self.engine.delta, self.target):
+                    if self.target_identity != self.storage.inspect_delta_snapshot(self.target):
                         raise _reject("INLINE_TARGET_CHANGED")
                     context = replace(context, evaluated_at=utc_now())
                     evidence = freeze_evidence(context, facts, profile=binding.profile, policy=binding.policy)
@@ -215,7 +222,7 @@ class InlineQualification:
                     error_code = "INLINE_POLICY_BLOCK"
                 else:
                     error_code = "INLINE_VERDICT_UNRESOLVED"
-        except (DataCoolieError, pl.exceptions.PolarsError, OSError) as error:
+        except (DataCoolieError, OSError) as error:
             code = error.details.get("reason_code") if isinstance(error, DataCoolieError) else None
             error_code = code if isinstance(code, str) and WIRE_CODE.fullmatch(code) else "INLINE_CANDIDATE_ERROR"
         if decision is None:

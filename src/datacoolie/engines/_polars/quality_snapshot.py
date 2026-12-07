@@ -6,6 +6,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -14,7 +15,7 @@ from deltalake.exceptions import DeltaError, TableNotFoundError
 
 from datacoolie.core.exceptions import EngineError
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
-from datacoolie.engines._polars.quality import evaluate_quality
+from datacoolie.engines.contracts.quality import QualityEvaluation, QualityMode
 from datacoolie.quality._semantics import EvaluationFacts
 
 
@@ -60,9 +61,21 @@ def _active_file(root: Path, uri: str) -> Path:
     return resolved
 
 
+class SnapshotEvaluator(Protocol):
+    def __call__(
+        self, frame: pl.LazyFrame, profile: QualityProfile, policy: QualityPolicy, /, *, mode: QualityMode,
+    ) -> QualityEvaluation: ...
+
+
 def assess_snapshot(
-    delta_table: type, root: Path, version: int, profile: QualityProfile, policy: QualityPolicy,
+    delta_table: type,
+    root: Path,
+    version: int,
+    profile: QualityProfile,
+    policy: QualityPolicy,
+    evaluator: SnapshotEvaluator,
 ) -> AssessedSnapshot:
+    """Evaluate the retained version inside the physical identity checks."""
     transaction_log = root / "_delta_log"
     try:
         if transaction_log.is_symlink():
@@ -93,7 +106,7 @@ def assess_snapshot(
         files = {_active_file(root, uri) for uri in table.file_uris()}
         fingerprints = {path: _file_identity(path) for path in files}
         candidate = pl.scan_delta(table)
-        facts = evaluate_quality(candidate, profile, policy, mode="standalone").facts
+        facts = evaluator(candidate, profile, policy, mode="standalone").facts
         if (
             root.resolve() != root
             or identity != (_directory_identity(root), _directory_identity(transaction_log))

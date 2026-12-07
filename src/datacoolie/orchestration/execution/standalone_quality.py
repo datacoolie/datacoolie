@@ -10,9 +10,9 @@ from typing import Callable, Literal
 from uuid import uuid4
 
 from datacoolie.core.constants import ConnectionType, Format
-from datacoolie.core.exceptions import ConfigurationError, DataCoolieError
+from datacoolie.core.exceptions import ConfigurationError
 from datacoolie.core.models.connection import Connection
-from datacoolie.engines.polars_engine import PolarsEngine
+from datacoolie.engines.base import BaseEngine
 from datacoolie.metadata.documents.quality import ResolvedQualityAssessment
 from datacoolie.orchestration.execution._quality_paths import (
     check_quality_isolation as _check_isolation,
@@ -20,9 +20,10 @@ from datacoolie.orchestration.execution._quality_paths import (
     quality_paths_overlap as _overlaps,
 )
 from datacoolie.platforms.local_platform import LocalPlatform
+from datacoolie.quality.execution import evaluate_snapshot
 from datacoolie.quality.results import ResultBundle, ResultContext, build_bundle, build_receipt, freeze_evidence
 from datacoolie.quality.results._records import ReceiptRecord
-from datacoolie.quality.results._wire import WIRE_CODE, canonical_json, utc
+from datacoolie.quality.results._wire import canonical_json, utc
 from datacoolie.quality.results.jsonl import JsonlResultSink
 from datacoolie.utils.time import utc_now
 
@@ -54,11 +55,6 @@ def _resolved_sink(
     root = _local_path(platform, connection.base_path)
     connection.configure["base_path"] = str(root)
     return JsonlResultSink(connection, _local_path(platform, recovery_root))
-
-
-def _reason(error: DataCoolieError) -> str:
-    code = error.details.get("reason_code")
-    return code if isinstance(code, str) and WIRE_CODE.fullmatch(code) else "QUALITY_EVALUATION_ERROR"
 
 
 def _write_diagnostic(
@@ -97,7 +93,7 @@ def _write_diagnostic(
 
 
 def run_assessment(
-    engine: PolarsEngine,
+    engine: BaseEngine,
     platform: LocalPlatform,
     selection: ResolvedQualityAssessment,
     *,
@@ -159,24 +155,7 @@ def run_assessment(
             "schema_name": target.schema_name, "table": target.table,
         },
     )
-    technical_error = None
-    facts = None
-    try:
-        evaluated = engine.assess_delta_snapshot(root, version, binding.profile, binding.policy)
-        facts = evaluated.facts
-        context = replace(context, evaluation_scope={
-            "kind": "full", "snapshot": {"kind": "delta", "version": evaluated.version, "table_id": evaluated.table_id},
-        })
-    except DataCoolieError as error:
-        technical_error = _reason(error)
-    if facts is not None and (
-        facts.evaluation_status == "FAILED"
-        or any(check.outcome in ("ERROR", "UNSUPPORTED") and not check.monitoring_only for check in facts.checks)
-        or (facts.overall_verdict == "UNDETERMINED" and facts.evaluation_status == "PARTIAL"
-            and any(check.outcome == "NOT_EVALUATED_DEPENDENCY" and not check.monitoring_only for check in facts.checks))
-    ):
-        technical_error = "QUALITY_EVALUATION_ERROR"
-    context = replace(context, evaluated_at=utc_now(), error_code=technical_error)
+    context, facts = evaluate_snapshot(engine, root, version, binding.profile, binding.policy, context)
     evidence = freeze_evidence(context, facts, profile=binding.profile, policy=binding.policy)
     result = build_bundle(evidence, stage="terminal", action_outcome="REPORT_ONLY" if facts else "NOT_APPLICABLE")
 
@@ -191,7 +170,7 @@ def run_assessment(
 
     outcome = StandaloneQualityOutcome(
         context.quality_run_id, context.assessment_run_id, facts.evaluation_status if facts else "FAILED",
-        facts.overall_verdict if facts else "UNDETERMINED", result, receipt, part_id, technical_error,
+        facts.overall_verdict if facts else "UNDETERMINED", result, receipt, part_id, context.error_code,
     )
     if log_base is not None:
         try:

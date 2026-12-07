@@ -20,6 +20,7 @@ Section layout
   ``remove_system_columns``, ``convert_timestamp_ntz_to_timestamp``
 - **Metrics** — ``count_rows``, ``is_empty``, ``get_columns``,
   ``get_schema``, ``get_max_values``, ``get_count_and_max_values``
+- **Quality** — optional evaluation, row routing, pinned snapshot and Inline C2 storage
 - **Maintenance** — ``table_exists_by_path``, ``table_exists_by_name``,
   ``get_history_by_path``, ``get_history_by_name``,
   ``compact_by_path``, ``compact_by_name``,
@@ -36,11 +37,21 @@ import math
 from abc import ABC, abstractmethod
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 import sys
 from typing import Any, Dict, Generic, List, Literal, Optional, Tuple, TypeVar
 
 from datacoolie.core.constants import SystemColumn, Format
 from datacoolie.core.exceptions import ConfigurationError, EngineError, TransformError
+from datacoolie.core.models.quality import QualityPolicy, QualityProfile
+from datacoolie.engines.contracts.quality import (
+    InlineQualityStorage,
+    QualityCapability,
+    QualityEvaluation,
+    QualityMode,
+    QualityRowSplit,
+    QualitySnapshotEvaluation,
+)
 from datacoolie.engines.contracts.windows import WindowSpec, normalize_window
 from datacoolie.platforms.base import BasePlatform, FileInfo
 from datacoolie.utils.path_utils import normalize_path
@@ -900,6 +911,52 @@ class BaseEngine(ABC, Generic[DF]):
         columns: List[str],
     ) -> Tuple[int, Dict[str, Any]]:
         """Return ``(row_count, {column: max_value})`` in one pass."""
+
+    # ==================================================================
+    # Quality
+    # ==================================================================
+
+    def quality_capabilities(self) -> frozenset[QualityCapability]:
+        """Return opt-in native Quality operations without reading or writing data."""
+        return frozenset()
+
+    def _unsupported_quality(self, capability: QualityCapability) -> EngineError:
+        return EngineError(
+            f"{type(self).__name__} does not support Quality {capability.value}",
+            details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED", "capability": capability.value},
+        )
+
+    def evaluate_quality(
+        self, frame: DF, profile: QualityProfile, policy: QualityPolicy, *, mode: QualityMode,
+    ) -> QualityEvaluation:
+        """Evaluate one stable candidate using the shared Quality semantics.
+
+        A policy failure is returned in the evaluation facts. Use
+        ``quality_capabilities`` during preflight before opening the input.
+        """
+        raise self._unsupported_quality(QualityCapability.EVALUATION)
+
+    def route_quality_rows(self, frame: DF, evaluation: QualityEvaluation) -> QualityRowSplit[DF]:
+        """Split a candidate with complete evidence from its own evaluation.
+
+        Implementations reject missing evidence, evidence from a different
+        engine or candidate, and evidence whose stage lifetime has ended.
+        """
+        raise self._unsupported_quality(QualityCapability.ROW_ROUTING)
+
+    def assess_delta_snapshot(
+        self, path: Path, version: int, profile: QualityProfile, policy: QualityPolicy,
+    ) -> QualitySnapshotEvaluation:
+        """Run Standalone evaluation while verifying the pinned snapshot's identity."""
+        raise self._unsupported_quality(QualityCapability.PINNED_DELTA_SNAPSHOT)
+
+    def inline_quality_storage(self) -> InlineQualityStorage[DF]:
+        """Return the physical adapter for a qualified Inline C2 profile."""
+        raise self._unsupported_quality(QualityCapability.INLINE_C2)
+
+    def quality_delta_table_head(self, path: Path) -> tuple[str, int]:
+        """Read the Delta table ID and head version for prior ACK verification."""
+        raise self._unsupported_quality(QualityCapability.DELTA_TABLE_HEAD)
 
     # ==================================================================
     # Maintenance

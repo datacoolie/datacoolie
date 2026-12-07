@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import os
+from pathlib import Path
+import subprocess
+import sys
 from typing import Optional
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -11,10 +15,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from datacoolie.core.exceptions import EngineError, TransformError
+from datacoolie.core.models.quality import QualityPolicy, QualityProfile
 from datacoolie.engines.base import BaseEngine
+from datacoolie.engines.contracts.quality import QualityCapability, QualityEvaluation, QualityMode
 from datacoolie.engines.contracts.windows import WindowSpec
 from datacoolie.platforms.local_platform import LocalPlatform
 from datacoolie.platforms.fabric_platform import FabricPlatform
+from datacoolie.quality import CheckFact, EvaluationFacts, GroupFact
 
 
 class StubEngine(BaseEngine[dict]):
@@ -221,6 +228,82 @@ class TestBaseEngineContract:
         # 33 abstract methods remaining after metrics moved to writers
         abstracts = getattr(BaseEngine, "__abstractmethods__", frozenset())
         assert len(abstracts) >= 31
+
+
+class TestBaseEngineQualityContract:
+    def test_legacy_plugin_has_no_quality_capabilities(self):
+        engine = StubEngine()
+        assert engine.quality_capabilities() == frozenset()
+
+    @pytest.mark.parametrize(("method", "capability", "args", "kwargs"), [
+        ("evaluate_quality", QualityCapability.EVALUATION, (None, None, None), {"mode": "inline"}),
+        ("route_quality_rows", QualityCapability.ROW_ROUTING, (None, None), {}),
+        ("assess_delta_snapshot", QualityCapability.PINNED_DELTA_SNAPSHOT, (None, 0, None, None), {}),
+        ("inline_quality_storage", QualityCapability.INLINE_C2, (), {}),
+        ("quality_delta_table_head", QualityCapability.DELTA_TABLE_HEAD, (None,), {}),
+    ])
+    def test_default_operations_refuse_before_touching_inputs(self, method, capability, args, kwargs):
+        engine = StubEngine()
+        with pytest.raises(EngineError) as error:
+            getattr(engine, method)(*args, **kwargs)
+        assert error.value.details == {
+            "reason_code": "QUALITY_ENGINE_UNSUPPORTED", "capability": capability.value,
+        }
+
+    @pytest.mark.parametrize("mode", ["inline", "standalone"])
+    def test_plugin_can_opt_into_evaluation_without_writer_capabilities(self, mode):
+        profile = QualityProfile(name="profile", checks=[{"name": "minimum", "type": "row_count", "min": 2}])
+        policy = QualityPolicy(
+            name="policy", actions={"inline": {"action": "block"}, "standalone": {"action": "report"}},
+            aggregate={"composition": {"all": ["minimum"]}},
+        )
+        facts = EvaluationFacts(
+            checks=(CheckFact("minimum", "row_count", False, "FAIL", observed_count=1),),
+            groups=(GroupFact(None, "aggregate", "FAIL"),),
+            scope_rows=1, overall_verdict="FAIL", evaluation_status="COMPLETED", evaluation_complete=True,
+        )
+
+        class EvaluatingPlugin(StubEngine):
+            def quality_capabilities(self) -> frozenset[QualityCapability]:
+                return frozenset({QualityCapability.EVALUATION})
+
+            def evaluate_quality(self, frame, profile, policy, *, mode: QualityMode) -> QualityEvaluation:
+                policy.validate_profile(profile, mode=mode)
+                return QualityEvaluation(facts)
+
+        engine: BaseEngine[dict] = EvaluatingPlugin()
+        assert engine.quality_capabilities() == frozenset({QualityCapability.EVALUATION})
+        evaluation = engine.evaluate_quality({"id": [1]}, profile, policy, mode=mode)
+        assert evaluation.facts is facts and evaluation.facts.overall_verdict == "FAIL"
+        assert evaluation.routing_evidence is None
+
+    def test_quality_contract_imports_without_native_backends(self):
+        product_root = Path(__file__).parents[3]
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = str(product_root / "src")
+        script = """
+import sys
+from importlib.abc import MetaPathFinder
+from typing import get_type_hints
+
+class BlockNativeBackends(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'polars', 'pyspark', 'deltalake'}:
+            raise AssertionError(f'Unexpected native backend import: {fullname}')
+
+sys.meta_path.insert(0, BlockNativeBackends())
+from datacoolie.engines import BaseEngine
+from datacoolie.engines.contracts.quality import QualityEvaluation
+from datacoolie.quality import EvaluationFacts
+
+assert get_type_hints(BaseEngine.evaluate_quality)['return'] is QualityEvaluation
+assert get_type_hints(QualityEvaluation)['facts'] is EvaluationFacts
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=product_root, env=environment,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 class TestConcreteDefaultMethods:

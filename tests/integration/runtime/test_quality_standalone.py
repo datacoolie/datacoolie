@@ -10,6 +10,7 @@ import pytest
 
 from datacoolie.core.exceptions import ConfigurationError
 from datacoolie.engines import PolarsEngine
+from datacoolie.engines.contracts.quality import QualityCapability
 from datacoolie.metadata import FileProvider
 from datacoolie.orchestration import DataCoolieDriver
 from datacoolie.platforms.local_platform import LocalPlatform
@@ -160,10 +161,9 @@ def test_confirmed_empty_snapshot_applies_row_group_policy(case, empty_policy, v
 
 def test_path_replacement_never_reports_a_successful_snapshot(case, monkeypatch):
     import polars as pl
-    from datacoolie.engines._polars import quality_snapshot
 
     metadata = _metadata(case)
-    evaluate = quality_snapshot.evaluate_quality
+    evaluate = PolarsEngine.evaluate_quality
 
     def replace_after_evaluation(*args, **kwargs):
         outcome = evaluate(*args, **kwargs)
@@ -171,7 +171,7 @@ def test_path_replacement_never_reports_a_successful_snapshot(case, monkeypatch)
         pl.DataFrame({"id": [5]}).write_delta(case)
         return outcome
 
-    monkeypatch.setattr(quality_snapshot, "evaluate_quality", replace_after_evaluation)
+    monkeypatch.setattr(PolarsEngine, "evaluate_quality", replace_after_evaluation)
     with _driver(metadata) as driver:
         outcome = driver.run_quality("audit", version=0)
     assert outcome.technical_error_code == "SNAPSHOT_CHANGED"
@@ -180,21 +180,36 @@ def test_path_replacement_never_reports_a_successful_snapshot(case, monkeypatch)
 
 def test_new_commit_during_evaluation_retains_the_admitted_version(case, monkeypatch):
     import polars as pl
-    from datacoolie.engines._polars import quality_snapshot
 
     metadata = _metadata(case)
-    evaluate = quality_snapshot.evaluate_quality
+    evaluate = PolarsEngine.evaluate_quality
+    modes = []
 
-    def advance_head(*args, **kwargs):
+    def advance_head(*args, mode):
+        modes.append(mode)
         pl.DataFrame({"id": [7]}).write_delta(case, mode="append")
-        return evaluate(*args, **kwargs)
+        return evaluate(*args, mode=mode)
 
-    monkeypatch.setattr(quality_snapshot, "evaluate_quality", advance_head)
+    monkeypatch.setattr(PolarsEngine, "evaluate_quality", advance_head)
     with _driver(metadata) as driver:
         outcome = driver.run_quality("audit", version=0)
     assert outcome.technical_error_code is None
     assert outcome.verdict == "FAIL"
+    assert modes == ["standalone"]
     assert project_reporting_rows(outcome.result).checks[0]["observed_metrics"][0]["value"] == 2
+
+
+def test_evaluator_only_engine_is_refused_before_standalone_snapshot(case, monkeypatch):
+    metadata = _metadata(case)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Standalone tried to open a snapshot without the capability")
+
+    monkeypatch.setattr(PolarsEngine, "quality_capabilities", lambda self: frozenset({QualityCapability.EVALUATION}))
+    monkeypatch.setattr(PolarsEngine, "assess_delta_snapshot", forbidden)
+    with _driver(metadata) as driver, pytest.raises(ConfigurationError) as rejected:
+        driver.run_quality("audit", version=0)
+    assert rejected.value.details["reason_code"] == "QUALITY_ENGINE_UNSUPPORTED"
 
 
 def test_monitoring_partial_preserves_policy_verdict_and_safe_log(case, monkeypatch):

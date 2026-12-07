@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from datacoolie.core.constants import DataFlowStatus, ExecutionType, Format
-from datacoolie.core.exceptions import PipelineError
+from datacoolie.core.exceptions import ConfigurationError, PipelineError
 from datacoolie.core.models.dataflow import DataFlow
 from datacoolie.destinations.runtime import DestinationRuntimeInfo
 from datacoolie.engines.base import BaseEngine

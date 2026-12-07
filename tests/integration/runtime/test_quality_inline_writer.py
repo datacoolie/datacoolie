@@ -15,6 +15,7 @@ from deltalake import DeltaTable
 from tests.integration.runtime.test_quality_inline_step1 import _metadata
 
 from datacoolie.engines._polars.transforms import add_system_columns
+from datacoolie.engines.contracts.quality import QualityCapability
 from datacoolie.orchestration import inline_runner
 from datacoolie.orchestration.execution import _inline_claims as claims
 
@@ -118,6 +119,16 @@ if "_worker" in sys.argv:
     DataCoolieDriver._create_source_reader = source
     pl.LazyFrame.sink_delta = sink
     delta.post_commit = forbidden_maintenance
+    if os.environ.get("C2_EVALUATOR_ONLY"):
+        from datacoolie.engines import PolarsEngine
+        from datacoolie.engines.contracts.quality import QualityCapability
+
+        PolarsEngine.quality_capabilities = lambda self: frozenset({QualityCapability.EVALUATION})
+    if os.environ.get("C2_FAIL_STAGE"):
+        def fail_stage(*args, **kwargs):
+            raise pl.exceptions.ComputeError("injected Parquet stage failure")
+
+        pl.LazyFrame.sink_parquet = fail_stage
     pair_fault = os.environ.get("C2_PAIR_FAULT")
     if pair_fault == "main_pre_entry_error":
         from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
@@ -298,6 +309,37 @@ def test_inline_writer_claim_failure_and_missing_ledger_stop_before_source(write
     assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
     assert DeltaTable(target).version() == 0
     assert not (probe / "source-calls").exists()
+
+
+@pytest.mark.parametrize("phase", ["supervisor", "worker"])
+def test_inline_c2_missing_capability_stops_before_source(writer_case, probe, monkeypatch, phase):
+    from datacoolie.engines import PolarsEngine
+
+    root, _, _, _, target, _ = writer_case
+    if phase == "supervisor":
+        monkeypatch.setattr(PolarsEngine, "quality_capabilities",
+                            lambda self: frozenset({QualityCapability.EVALUATION}))
+    else:
+        monkeypatch.setenv("C2_EVALUATOR_ONLY", "1")
+
+    assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
+    assert (_batch(root) / "claim.json").exists() is (phase == "worker")
+    assert not (probe / "source-calls").exists()
+    assert not (probe / "writer-calls").exists()
+    assert DeltaTable(target).version() == 0
+
+
+def test_inline_native_stage_failure_never_invokes_writer(writer_case, probe, monkeypatch):
+    root, _, _, _, target, _ = writer_case
+    monkeypatch.setenv("C2_FAIL_STAGE", "1")
+
+    reply = _submit(writer_case)
+    assert reply["disposition"] == "FINAL"
+    assert reply["final"]["writer_effect"] == "NOT_INVOKED"
+    assert reply["final"]["reason"] == "INLINE_CANDIDATE_ERROR"
+    assert not (_batch(root) / "invoked.json").exists()
+    assert not (probe / "writer-calls").exists()
+    assert DeltaTable(target).version() == 0
 
 
 def test_inline_writer_uncorrelated_final_stops_resubmission_before_source(writer_case, probe):

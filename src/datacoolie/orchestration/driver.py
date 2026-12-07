@@ -1109,13 +1109,11 @@ class DataCoolieDriver:
             if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
                 raise ConfigurationError("Standalone Quality requires FileProvider and LocalPlatform",
                                          details={"reason_code": "QUALITY_PROVIDER_UNSUPPORTED"})
-            try:
-                from datacoolie.engines.polars_engine import PolarsEngine
-            except ImportError:
-                raise ConfigurationError("Standalone Quality requires Polars",
-                                         details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"}) from None
-            if not isinstance(self._engine, PolarsEngine) or self._config.dry_run:
-                raise ConfigurationError("Standalone Quality requires Polars execution",
+            from datacoolie.engines.contracts.quality import QualityCapability
+
+            if (self._config.dry_run
+                    or QualityCapability.PINNED_DELTA_SNAPSHOT not in self._engine.quality_capabilities()):
+                raise ConfigurationError("Standalone Quality requires pinned Delta snapshot capability",
                                          details={"reason_code": "QUALITY_ENGINE_UNSUPPORTED"})
             from datacoolie.orchestration.execution.standalone_quality import run_assessment
 
@@ -1438,11 +1436,10 @@ class DataCoolieDriver:
             provider, platform = self._metadata_provider, self._engine.platform
             if not isinstance(provider, FileProvider) or not isinstance(platform, LocalPlatform):
                 raise ConfigurationError("Inline qualification requires FileProvider and LocalPlatform")
-            from datacoolie.engines.polars_engine import PolarsEngine
             from datacoolie.orchestration.execution.inline_quality import InlineQualification
 
-            if not isinstance(self._engine, PolarsEngine) or self._config.dry_run:
-                raise ConfigurationError("Inline qualification requires a Polars execution session")
+            if self._config.dry_run:
+                raise ConfigurationError("Inline qualification requires live execution")
             quarantine_default = writer_admission.quarantine_default if writer_admission is not None else None
             selection = (provider.get_inline_quality(dataflow_id, quarantine_default=quarantine_default)
                          if quarantine_default is not None else provider.get_inline_quality(dataflow_id))
