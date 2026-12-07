@@ -3,6 +3,12 @@
   "schema_kind": "metadata",
   "schemas": [
     {
+      "version": "0.3.0",
+      "path": "0.3.0/metadata.schema.json",
+      "url": "https://datacoolie.github.io/datacoolie/schema/0.3.0/metadata.schema.json",
+      "sha256": "be920dda56a5f7bc89158ba56ead9f8e5553a0962557dc89290a1b72ad6d7570"
+    },
+    {
       "version": "0.2.0",
       "path": "0.2.0/metadata.schema.json",
       "url": "https://datacoolie.github.io/datacoolie/schema/0.2.0/metadata.schema.json",

@@ -80,6 +80,55 @@ compatible versioned URL when an artifact must remain reproducible. The
 installed CLI validates with its bundled compatible schema; it does not fetch
 the URL. The Driver does not download it at runtime.
 
+### Author Quality metadata
+
+Use a DataCoolie package compatible with metadata schema `0.3.0` and pin
+`https://datacoolie.github.io/datacoolie/schema/0.3.0/metadata.schema.json` for
+Quality metadata. Define checks in `quality_profiles`, compose them in
+`quality_policies`, and bind a profile and policy from `dataflows[].quality`
+or `quality_assessments`. Keep references in the same workspace. For hand
+editing, use a `quality/` directory under the metadata root.
+
+```text
+metadata/
+└── quality/
+    ├── profiles.yml      # quality_profiles
+    ├── policies.yml      # quality_policies
+    └── assessments.yml   # quality_assessments
+```
+
+The section key inside each file determines its contents. JSON shards and a
+single file containing several sections work with the same metadata schema.
+Use the `preserve` build layout to keep these file boundaries.
+
+Quality inputs and build artifacts can use JSON, YAML, or [XLSX](../providers/file.md#quality-workbooks).
+JSON is the default build format. Write tolerances as numbers and calendar
+dates in quotes, such as `"2026-01-01"`.
+
+```bash
+dc validate --format json
+dc inspect metadata --section quality_policies --full --format json
+dc build --metadata-format json --format json
+```
+
+Validate the selected build through the CLI, then pass its prepared metadata
+directory to FileProvider. See [Quality overrides](../providers/file.md#override-quality-sections)
+for explicit section replacement.
+
+- **Inline** evaluates the DataFrame that reaches the destination, which can
+  be an incremental batch. Use the supervised Polars C2 runner on Linux/ext4
+  with a pre-existing local Delta append target and fixed schema. The stage
+  is bounded to 100,000 rows and 128 MiB. The runner supports `observe`,
+  `block`, `reject_rows`, and `quarantine`, with publication `off` or
+  `best_effort`. Quarantine uses a separate pre-existing Delta target.
+  Set an owner, access permissions, and retention before routing live data.
+- **Standalone** evaluates the complete snapshot at the local Delta version
+  passed to `DataCoolieDriver.run_quality()` on Polars. The business target
+  is read-only. JSONL result publication supports `off` and `best_effort`.
+- **Spark35** support covers the evaluator. Quality-enabled replay is refused
+  before Source, and enabled Inline requires the supervised runner. Omit the
+  binding or set `quality.enabled: false` for ordinary ETL without Quality.
+
 ### Keep names readable
 
 Connections always need a nonblank `name`. Keep that name unique in the active

@@ -8,14 +8,21 @@ from pathlib import Path
 from typing import Any
 
 from datacoolie import __version__
+from datacoolie.metadata.documents.parsers import has_quality_metadata
 
 from ..config import MetadataOutput, ProjectConfig
-from ..documents import MetadataSnapshot, canonical_json, check_output_format, load_snapshot
+from ..documents import (
+    MetadataSnapshot,
+    canonical_json,
+    check_output_format,
+    load_snapshot,
+)
 from ..errors import ProjectError, ProjectValidationError
 from ..overlays import resolve_environment
 from ..runners import RunnerLayout, discover_runner_layout
 from ..validation.metadata import validate_metadata_document
 from .functions import FunctionPackagingPlan, _component_files, plan_function_packaging
+from .metadata import ProjectedMetadataFile, check_excel_projection, project_metadata_files
 
 
 def _sha256(path: Path) -> str:
@@ -90,6 +97,8 @@ class BuildPlan:
     runner_layout: RunnerLayout
     source_inputs: list[dict[str, str]]
     resolved_by_environment: dict[str, dict[str, Any]]
+    metadata_by_environment: dict[str, list[ProjectedMetadataFile]]
+    quality_excel_preflight: bool
     warnings: list[dict[str, Any]]
     function_plans: tuple[FunctionPackagingPlan, ...]
     layout: str
@@ -109,6 +118,8 @@ class BuildPlan:
                 "environments": {},
             }
         }
+        if self.quality_excel_preflight:
+            component_preview["metadata"]["quality_excel_round_trip_preflight"] = True
         for environment, metadata in self.resolved_by_environment.items():
             component_preview["metadata"]["environments"][environment] = {
                 "output_path": (Path(environment) / self.config.metadata.path).as_posix(),
@@ -184,7 +195,7 @@ def _component_file_count(config: ProjectConfig, name: str) -> int:
 def _entity_counts(metadata: dict[str, Any]) -> dict[str, int]:
     return {
         section: len(metadata.get(section, []))
-        for section in ("connections", "dataflows", "schema_hints")
+        for section in ("connections", "dataflows", "schema_hints", "quality_profiles", "quality_policies", "quality_assessments")
         if isinstance(metadata.get(section), list)
     }
 
@@ -216,6 +227,8 @@ def create_build_plan(
         check_output_format(effective_format)
     source_inputs = _source_inputs(config, runner_layout=runner_layout)
     resolved_by_environment: dict[str, dict[str, Any]] = {}
+    metadata_by_environment: dict[str, list[ProjectedMetadataFile]] = {}
+    quality_excel_preflight = False
     warnings: list[dict[str, Any]] = []
 
     for environment in sorted(config.environments):
@@ -235,12 +248,22 @@ def create_build_plan(
                 else ()
             ),
             artifact_root=config.project_dir,
+            authored_documents=snapshot.documents,
+            origins=snapshot.origins,
+            origin_paths=snapshot.origin_paths,
         )
         if report.errors:
             raise ProjectValidationError(
                 f"Metadata validation failed for environment {environment}",
                 details=report.to_dict(),
             )
+        outputs = project_metadata_files(snapshot, resolved, layout=layout, fmt=effective_format)
+        if has_quality_metadata(resolved):
+            for output in outputs:
+                if output.format == "excel":
+                    check_excel_projection(output)
+                    quality_excel_preflight = True
+        metadata_by_environment[environment] = outputs
         resolved_by_environment[environment] = resolved
         warnings.extend(item.to_dict() for item in report.warnings)
 
@@ -274,6 +297,8 @@ def create_build_plan(
         runner_layout=runner_layout,
         source_inputs=source_inputs,
         resolved_by_environment=resolved_by_environment,
+        metadata_by_environment=metadata_by_environment,
+        quality_excel_preflight=quality_excel_preflight,
         warnings=warnings,
         function_plans=function_plans,
         layout=layout,

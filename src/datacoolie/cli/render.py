@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from decimal import Decimal
 from typing import Any, TextIO
 
 
@@ -18,7 +19,17 @@ def render(value: Any, *, requested: str | None = None, stream: TextIO | None = 
     output = stream or sys.stdout
     mode = choose_format(requested, stream=output)
     if mode == "json":
-        encoded = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)
+        if _contains_decimal(value):
+            from datacoolie.metadata.documents.quality_codec import dump_quality_json
+
+            encoded = dump_quality_json(
+                value,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        else:
+            encoded = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)
         output.write(encoded + "\n")
         return
     if isinstance(value, dict):
@@ -62,6 +73,16 @@ def _render_list(value: list[Any], output: TextIO, level: int) -> None:
             _render_list(child, output, level + 1)
         else:
             output.write(f"{prefix}- {child}\n")
+
+
+def _contains_decimal(value: Any) -> bool:
+    if isinstance(value, Decimal):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_decimal(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_decimal(item) for item in value)
+    return False
 
 
 def render_error(

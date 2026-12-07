@@ -120,7 +120,9 @@ def build_index(root: Path | str | None = None) -> dict[str, Any]:
     }
 
 
-def build_public_index(root: Path | str | None = None) -> dict[str, Any]:
+def build_public_index(
+    root: Path | str | None = None, *, latest_version: str | None = None
+) -> dict[str, Any]:
     """Build the public index with a generated stable ``latest`` alias."""
 
     index = build_index(root)
@@ -128,9 +130,13 @@ def build_public_index(root: Path | str | None = None) -> dict[str, Any]:
         entry
         for entry in index["schemas"]
         if not Version(entry["version"]).is_prerelease
+        and (latest_version is None or entry["version"] == latest_version)
     ]
     if not stable_entries:
-        raise ValueError("No stable metadata schema is available for the latest alias")
+        raise ValueError(
+            f"No stable metadata schema is available for the latest alias"
+            f" (requested version: {latest_version or 'any'})"
+        )
     source = stable_entries[0]
     return {
         "index_version": index["index_version"],
@@ -151,9 +157,16 @@ def index_bytes(root: Path | str | None = None) -> bytes:
     return (json.dumps(build_index(root), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def public_index_bytes(root: Path | str | None = None) -> bytes:
+def public_index_bytes(
+    root: Path | str | None = None, *, latest_version: str | None = None
+) -> bytes:
     return (
-        json.dumps(build_public_index(root), indent=2, ensure_ascii=False) + "\n"
+        json.dumps(
+            build_public_index(root, latest_version=latest_version),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
     ).encode("utf-8")
 
 

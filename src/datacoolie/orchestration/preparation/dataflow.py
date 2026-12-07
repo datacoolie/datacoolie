@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import Callable, Optional
 
 from datacoolie.core.constants import ExecutionType
+from datacoolie.core.exceptions import ConfigurationError
 from datacoolie.core.models.connection import Connection
 from datacoolie.core.models.dataflow import DataFlow
 from datacoolie.logging.configuration.constants import LogEvent
@@ -51,6 +52,16 @@ def prepare_execution_dataflow(
         ExecutionType.MAINTENANCE.value,
     }:
         raise ValueError(f"Unsupported preparation operation: {operation_type!r}")
+
+    if (
+        operation_type in {ExecutionType.ETL.value, ExecutionType.REPLAY.value}
+        and dataflow.quality is not None
+        and dataflow.quality.enabled
+    ):
+        raise ConfigurationError(
+            "Enabled Quality is not supported for execution yet",
+            details={"field": "quality.enabled", "operation_type": operation_type},
+        )
 
     metadata: DataFlow = dataflow.model_copy(deep=True)
     execution: DataFlow = metadata.model_copy(deep=True)

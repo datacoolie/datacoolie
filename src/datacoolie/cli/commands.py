@@ -7,6 +7,7 @@ from typing import Any
 import os
 import uuid
 
+from datacoolie.metadata.documents.parsers import QUALITY_SECTION_KEYS
 from datacoolie.project.build import build_project
 from datacoolie.project.config import discover_project, load_project_config
 from datacoolie.project.documents import canonical_json, decode_file, encode_document, format_for_path
@@ -124,6 +125,9 @@ def execute(args: Any) -> dict[str, Any]:
                     else (config.absolute_component_paths("sql") if config and config.sql else None)
                 ),
                 artifact_root=Path(args.artifact_base_path).expanduser().resolve() if args.artifact_base_path else None,
+                authored_documents=snapshot.documents,
+                origins=snapshot.origins,
+                origin_paths=snapshot.origin_paths,
             )
             payload = report.to_dict()
             details = payload.setdefault("details", {})
@@ -159,8 +163,10 @@ def execute(args: Any) -> dict[str, Any]:
         if sub == "metadata":
             if (args.name or args.stage or args.full) and not args.section:
                 raise CLIUsageError("--name, --stage, and --full require --section")
-            if args.name and args.section not in {"connections", "dataflows"}:
-                raise CLIUsageError("--name is supported only for connections or dataflows")
+            if args.name and args.section not in {"connections", "dataflows", *QUALITY_SECTION_KEYS}:
+                raise CLIUsageError(
+                    "--name is supported only for connections, dataflows, or Quality sections"
+                )
             if args.stage and args.section != "dataflows":
                 raise CLIUsageError("--stage is supported only for dataflows")
             config = _config(args) if (args.metadata_path is None or args.project_dir) else None
@@ -212,10 +218,11 @@ def execute(args: Any) -> dict[str, Any]:
                 raise ProjectError(
                     f"Output extension {target.suffix!r} does not match --to {args.to!r}"
                 )
+        encoded = encode_document(document, output_format)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f".{target.stem}.tmp-{uuid.uuid4().hex}{target.suffix}")
         try:
-            temporary.write_bytes(encode_document(document, output_format))
+            temporary.write_bytes(encoded)
             # Decode the produced representation to prove semantic round-trip
             # before replacing a pre-existing output.
             decoded = decode_file(temporary)

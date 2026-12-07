@@ -12,12 +12,23 @@ from __future__ import annotations
 import io
 import json
 import math
+from contextlib import ExitStack
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 from datacoolie.core.exceptions import MetadataError
 from datacoolie.utils.converters import convert_to_bool
 from datacoolie.utils.collections import ensure_list
+
+from .excel_quality import (
+    METADATA_SHEET,
+    QUALITY_FIELDS,
+    has_quality_column,
+    read_quality_bindings,
+    read_quality_sheet,
+    read_schema_marker,
+)
+from .quality_codec import has_quality_metadata
 
 
 def _convert_excel_integer(value: Any) -> int | None:
@@ -173,23 +184,39 @@ def parse_excel(
             "Install it with:  pip install openpyxl"
         ) from exc
     display_path = source_path or (source if isinstance(source, str) else "<bytes>")
-    try:
-        workbook_source: Any = io.BytesIO(source) if isinstance(source, bytes) else source
-        workbook = openpyxl.load_workbook(
-            workbook_source,
-            read_only=True,
-            data_only=True,
-        )
-    except Exception as exc:
-        raise MetadataError(f"Cannot read Excel metadata file: {display_path}") from exc
-    try:
-        expected_sheets = {"connections", "dataflows", "schema_hints"}
-        if not expected_sheets.intersection(set(workbook.sheetnames)):
+    def load(*, data_only: bool) -> Any:
+        try:
+            workbook_source = io.BytesIO(source) if isinstance(source, bytes) else source
+            return openpyxl.load_workbook(workbook_source, read_only=True, data_only=data_only)
+        except Exception as exc:
+            raise MetadataError(f"Cannot read Excel metadata file: {display_path}") from exc
+
+    with ExitStack() as stack:
+        workbook = load(data_only=True)
+        stack.callback(workbook.close)
+        expected_sheets = {"connections", "dataflows", "schema_hints", *QUALITY_FIELDS}
+        sheets = set(workbook.sheetnames)
+        if not expected_sheets.intersection(sheets):
             raise MetadataError(
                 f"Excel metadata file contains none of the supported sheets: {display_path}"
             )
-        sheets = set(workbook.sheetnames)
+
         sections: Dict[str, Any] = {}
+        bindings = None
+        has_binding = "dataflows" in sheets and has_quality_column(workbook["dataflows"])
+        if has_binding or sheets.intersection({METADATA_SHEET, *QUALITY_FIELDS}):
+            # Read the authored cells to reject formulas even when they have no
+            # cached value. Legacy fields still use the original cached view.
+            literal = load(data_only=False)
+            stack.callback(literal.close)
+            for sheet in QUALITY_FIELDS:
+                if sheet in sheets:
+                    sections[sheet] = read_quality_sheet(literal[sheet], display_path)
+            if METADATA_SHEET in sheets:
+                sections["$schema"] = read_schema_marker(literal[METADATA_SHEET], display_path)
+            if has_binding:
+                bindings = read_quality_bindings(literal["dataflows"], display_path)
+
         if "connections" in sheets:
             sections["connections"] = parse_excel_connections(
                 workbook,
@@ -199,15 +226,24 @@ def parse_excel(
             sections["dataflows"] = parse_excel_dataflows(
                 workbook,
                 source_path=source_path,
+                quality_bindings=bindings,
             )
         if "schema_hints" in sheets:
             sections["schema_hints"] = parse_excel_schema_hints(
                 workbook,
                 source_path=source_path,
             )
+        if "$schema" in sections and has_quality_metadata(sections):
+            from .quality import validate_quality_schema_markers
+
+            try:
+                validate_quality_schema_markers(
+                    [(sections["$schema"], f"{display_path} [{METADATA_SHEET}]")],
+                    quality_present=True,
+                )
+            except MetadataError as exc:
+                raise MetadataError(str(exc), details={"quality": True}) from exc
         return sections
-    finally:
-        workbook.close()
 
 
 def parse_excel_connections(
@@ -264,12 +300,14 @@ def parse_excel_dataflows(
     wb: Any,
     *,
     source_path: Optional[str] = None,
+    quality_bindings: dict[int, dict[str, Any]] | None = None,
 ) -> List[Dict[str, Any]]:
     """Parse the ``dataflows`` worksheet."""
 
     dataflows: List[Dict[str, Any]] = []
     for row_number, row in excel_sheet_rows(wb, "dataflows"):
-        if not any(cast(value) is not None for value in row.values()):
+        binding = quality_bindings.get(row_number) if quality_bindings is not None else None
+        if binding is None and not any(cast(value) is not None for value in row.values()):
             continue
         source_connection = _cast_exact(row.get("source_connection_name"))
         if source_connection is None:
@@ -303,6 +341,8 @@ def parse_excel_dataflows(
         transform_base: Dict[str, Any] = {}
         try:
             for key, raw_value in row.items():
+                if key == "quality":
+                    continue
                 if key == "transform":
                     parsed = json_cell(raw_value)
                     if isinstance(parsed, dict):
@@ -352,6 +392,8 @@ def parse_excel_dataflows(
         merged_transform = {**transform_base, **transform}
         if merged_transform:
             dataflow["transform"] = merged_transform
+        if binding is not None:
+            dataflow["quality"] = binding
         if dataflow:
             dataflows.append(dataflow)
     return dataflows

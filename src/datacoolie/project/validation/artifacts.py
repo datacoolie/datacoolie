@@ -403,6 +403,9 @@ def validate_artifact(
                     source=str(metadata_root),
                     sql_root=tuple(sql_roots),
                     artifact_root=artifact,
+                    authored_documents=snapshot.documents,
+                    origins=snapshot.origins,
+                    origin_paths=snapshot.origin_paths,
                 )
                 metadata_reports.append(report)
                 errors.extend(report.errors)
@@ -593,6 +596,9 @@ def validate_artifact(
                     source=str(metadata_root),
                     sql_root=tuple(sql_roots),
                     artifact_root=environment_root,
+                    authored_documents=snapshot.documents,
+                    origins=snapshot.origins,
+                    origin_paths=snapshot.origin_paths,
                 )
                 metadata_reports.append(report)
                 errors.extend(report.errors)
@@ -772,6 +778,9 @@ def validate_artifact(
                     source=str(metadata_root),
                     sql_root=None,
                     artifact_root=artifact,
+                    authored_documents=snapshot.documents,
+                    origins=snapshot.origins,
+                    origin_paths=snapshot.origin_paths,
                 )
                 metadata_reports.append(report)
                 errors.extend(report.errors)

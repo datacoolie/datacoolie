@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from datacoolie.metadata.documents.parsers import QUALITY_SECTION_KEYS, has_quality_metadata
 from .config import ProjectConfig
 from .documents import load_snapshot
 from .errors import ProjectValidationError
@@ -118,15 +119,17 @@ def inspect_metadata(
     stage: str | None = None,
     full: bool = False,
 ) -> dict[str, Any]:
-    valid_sections = {"connections", "dataflows", "schema_hints"}
+    valid_sections = {"connections", "dataflows", "schema_hints", *QUALITY_SECTION_KEYS}
     if (name or stage or full) and section is None:
         raise ProjectValidationError(
             "--name, --stage, and --full require --section"
         )
     if section is not None and section not in valid_sections:
         raise ProjectValidationError(f"Unknown metadata section: {section}")
-    if name and section not in {"connections", "dataflows"}:
-        raise ProjectValidationError("--name is supported only for connections or dataflows")
+    if name and section not in {"connections", "dataflows", *QUALITY_SECTION_KEYS}:
+        raise ProjectValidationError(
+            "--name is supported only for connections, dataflows, or Quality sections"
+        )
     if stage and section != "dataflows":
         raise ProjectValidationError("--stage is supported only for dataflows")
     if metadata_path is None:
@@ -148,6 +151,14 @@ def inspect_metadata(
         ],
         "counts": {key: len(metadata.get(key, [])) for key in ("connections", "dataflows", "schema_hints")},
     }
+    if has_quality_metadata(metadata):
+        result["counts"].update(
+            {key: len(metadata.get(key, [])) for key in QUALITY_SECTION_KEYS}
+        )
+        result["counts"]["quality_bindings"] = sum(
+            isinstance(item, dict) and "quality" in item
+            for item in metadata.get("dataflows", [])
+        )
     if section:
         values = metadata.get(section, [])
         if name or stage:
@@ -156,10 +167,18 @@ def inspect_metadata(
                 if (not name or item.get("name") == name)
                 and (not stage or item.get("stage") == stage)
             ]
-        result["items"] = _redact(values) if full else [
-            {key: item.get(key) for key in ("name", "dataflow_id", "stage", "connection_name", "table_name") if key in item}
-            for item in values
-        ]
+        if full:
+            result["items"] = _redact(values)
+        elif section in QUALITY_SECTION_KEYS:
+            result["items"] = [
+                {key: item.get(key) for key in ("name", "workspace_id") if key in item}
+                for item in values
+            ]
+        else:
+            result["items"] = [
+                {key: item.get(key) for key in ("name", "dataflow_id", "stage", "connection_name", "table_name") if key in item}
+                for item in values
+            ]
     return result
 
 

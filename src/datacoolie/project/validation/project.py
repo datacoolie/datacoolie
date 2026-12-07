@@ -117,6 +117,9 @@ def validate_project(
                         config.absolute_component_paths("sql") if config.sql else ()
                     ),
                     artifact_root=config.project_dir,
+                    authored_documents=snapshot.documents,
+                    origins=snapshot.origins,
+                    origin_paths=snapshot.origin_paths,
                 )
                 metadata_reports.append(report)
                 errors.extend(report.errors)

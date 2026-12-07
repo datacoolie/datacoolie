@@ -2,39 +2,54 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, Optional, Set
 
 from datacoolie.core.exceptions import MetadataError
 
+from .quality_codec import (
+    QUALITY_SECTION_KEYS,
+    _QualityCodecError,
+    dump_quality_json,
+    dump_quality_yaml,
+    has_quality_metadata,
+    parse_json_document as _parse_json_document,
+    parse_yaml_document as _parse_yaml_document,
+)
+
 
 METADATA_SECTION_KEYS: frozenset[str] = frozenset(
-    {"connections", "dataflows", "schema_hints"}
+    {"connections", "dataflows", "schema_hints", *QUALITY_SECTION_KEYS}
 )
 SUPPORTED_METADATA_SUFFIXES: tuple[str, ...] = (".json", ".yaml", ".yml", ".xlsx")
 
 
 def parse_json_document(raw: str, path: str) -> Any:
-    """Decode JSON text and attach the source path to parse failures."""
+    """Decode JSON, retaining exact numbers and strict keys inside Quality."""
 
     try:
-        return json.loads(raw)
-    except (TypeError, json.JSONDecodeError) as exc:
+        return _parse_json_document(raw, path)
+    except _QualityCodecError as exc:
+        raise MetadataError(f"Cannot parse metadata config: {path}: {exc}",
+                            details={"quality": True}) from exc
+    except (TypeError, ValueError) as exc:
         raise MetadataError(f"Cannot parse metadata config: {path}") from exc
 
 
 def parse_yaml_document(raw: str, path: str) -> Any:
-    """Decode YAML text using the optional PyYAML dependency."""
+    """Decode YAML while preserving legacy scalars outside Quality."""
 
     try:
-        import yaml  # noqa: WPS433 — optional dependency
+        __import__("yaml")
     except ImportError as exc:
         raise MetadataError(
             "PyYAML is required for YAML metadata files.  "
             "Install it with:  pip install pyyaml"
         ) from exc
     try:
-        return yaml.safe_load(raw)
+        return _parse_yaml_document(raw, path)
+    except _QualityCodecError as exc:
+        raise MetadataError(f"Cannot parse metadata config: {path}: {exc}",
+                            details={"quality": True}) from exc
     except Exception as exc:
         raise MetadataError(f"Cannot parse metadata config: {path}") from exc
 
@@ -63,6 +78,21 @@ def validate_document(
         wrapper = document["metadata"]
         if not isinstance(wrapper, dict):
             raise MetadataError(f"Metadata wrapper must contain a mapping: {path}")
+        if has_quality_metadata(document):
+            outer_has_schema = "$schema" in document
+            inner_has_schema = "$schema" in wrapper
+            if (
+                outer_has_schema
+                and inner_has_schema
+                and document["$schema"] != wrapper["$schema"]
+            ):
+                raise MetadataError(
+                    f"Conflicting outer and inner $schema markers for Quality metadata: {path}",
+                    details={"quality": True},
+                )
+            if outer_has_schema and not inner_has_schema:
+                wrapper = dict(wrapper)
+                wrapper["$schema"] = document["$schema"]
         document = wrapper
 
     present = section_keys.intersection(document)
@@ -73,8 +103,8 @@ def validate_document(
         )
     if not present:
         raise MetadataError(
-            "Metadata document must contain a connections, dataflows, or "
-            f"schema_hints section: {path}"
+            f"Metadata document must contain one of these sections: "
+            f"{', '.join(sorted(section_keys))}: {path}"
         )
     for section in present:
         if not isinstance(document[section], list):
@@ -84,7 +114,11 @@ def validate_document(
 
 __all__ = [
     "METADATA_SECTION_KEYS",
+    "QUALITY_SECTION_KEYS",
     "SUPPORTED_METADATA_SUFFIXES",
+    "dump_quality_json",
+    "dump_quality_yaml",
+    "has_quality_metadata",
     "parse_json_document",
     "parse_yaml_document",
     "validate_document",

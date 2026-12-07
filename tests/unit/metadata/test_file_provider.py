@@ -27,6 +27,7 @@ from datacoolie.metadata.documents.mapping import resolve_connection
 from datacoolie.metadata.file_provider import FileProvider
 from datacoolie.metadata.contracts.context import MetadataProviderStartupContext
 from datacoolie.platforms.local_platform import LocalPlatform
+from datacoolie.project.documents import encode_document
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,46 @@ def _write_yaml_config(tmp_path: Path, data: Dict[str, Any], name: str = "config
     return str(config_path)
 
 
+def _quality_config(*, include_assessment: bool = False) -> Dict[str, Any]:
+    data = json.loads(json.dumps(MINIMAL_CONFIG))
+    data["connections"][0]["configure"]["use_schema_hint"] = True
+    data["dataflows"][0]["dataflow_id"] = "df-orders-stable"
+    data["dataflows"][0]["quality"] = {
+        "enabled": True,
+        "profile_ref": "orders.core",
+        "policy_ref": "orders.standard",
+    }
+    data["dataflows"][0]["transform"]["schema_hints"] = []
+    data["quality_profiles"] = [{
+        "name": "orders.core",
+        "checks": [{"name": "id_required", "type": "not_null", "column": "order_id"}],
+    }]
+    actions = {"inline": {"action": "block"}}
+    if include_assessment:
+        actions["standalone"] = {"action": "report"}
+        data["quality_assessments"] = [{
+            "name": "orders.audit",
+            "profile_ref": "orders.core",
+            "policy_ref": "orders.standard",
+            "target": {"connection_name": "bronze_adls", "table": "orders"},
+            "selection": {"kind": "full"},
+        }]
+    data["quality_policies"] = [{
+        "name": "orders.standard",
+        "actions": actions,
+        "row_groups": [{
+            "name": "required",
+            "composition": {"all": ["id_required"]},
+        }],
+    }]
+    data["schema_hints"] = [{
+        "connection_name": "bronze_adls",
+        "table_name": "orders",
+        "hints": [{"column_name": "order_id", "data_type": "STRING"}],
+    }]
+    return data
+
+
 # ===========================================================================
 # Constructor / config loading
 # ===========================================================================
@@ -112,6 +153,242 @@ def _write_yaml_config(tmp_path: Path, data: Dict[str, Any], name: str = "config
 
 class TestFileProviderInit:
     """Configuration loading and parsing."""
+
+    def test_quality_file_replaces_only_present_sections(self, tmp_path: Path) -> None:
+        data = _quality_config(include_assessment=True)
+        base = _write_json_config(tmp_path, data, "base.json")
+        updated_policy = {**data["quality_policies"][0], "empty_selection": "reject"}
+        override = _write_json_config(tmp_path, {"quality_policies": [updated_policy]}, "quality.json")
+
+        with FileProvider(config_path=base, quality_path=override, platform=LocalPlatform()) as provider:
+            flow = provider.get_dataflow_by_id("df-orders-stable")
+            assert flow.quality.policy_ref == "orders.standard"
+            assert flow.transform.schema_hints[0].column_name == "order_id"
+            assert provider._data["quality_policies"] == [updated_policy]
+            assert provider._data["quality_profiles"] == data["quality_profiles"]
+            assert provider._data["quality_assessments"] == data["quality_assessments"]
+
+    @pytest.mark.parametrize("directory", [False, True])
+    def test_quality_override_excludes_nested_files_from_primary_discovery(
+        self, tmp_path: Path, monkeypatch, directory: bool,
+    ) -> None:
+        data = _quality_config()
+        _write_json_config(tmp_path, data, "base.json")
+        quality = tmp_path / "quality"
+        nested = quality / "nested"
+        nested.mkdir(parents=True)
+        profile = data["quality_profiles"][0]
+        edited = {**profile, "checks": [{**profile["checks"][0], "column": "new_id"}]}
+        profiles = _write_yaml_config(nested, {"quality_profiles": [edited]}, "profiles.yml")
+        if directory:
+            policy = {**data["quality_policies"][0], "empty_selection": "reject"}
+            _write_json_config(quality, {"quality_policies": [policy]}, "policies.json")
+            extra = {**profile, "name": "orders.extra"}
+            _write_json_config(quality, {"quality_profiles": [extra]}, "extra.json")
+        expected_profiles = [extra, edited] if directory else [edited]
+
+        monkeypatch.chdir(tmp_path)
+        platform = LocalPlatform()
+        with patch.object(platform, "read_file", wraps=platform.read_file) as read_file:
+            with FileProvider(
+                metadata_base_path=".",
+                quality_path="quality" if directory else "quality/nested/profiles.yml",
+                platform=platform,
+            ) as provider:
+                assert provider.get_dataflow_by_id("df-orders-stable").quality.enabled
+                assert provider._data["quality_profiles"] == expected_profiles
+                assert provider._data["quality_policies"][0].get("empty_selection") == (
+                    "reject" if directory else None
+                )
+                provider.clear_cache()
+                assert provider._data["quality_profiles"] == expected_profiles
+            assert sum(Path(call.args[0]).resolve() == Path(profiles) for call in read_file.call_args_list) == 1
+
+    @pytest.mark.parametrize("fmt", ["json", "excel"])
+    def test_quality_override_empty_section_clears_assessments(self, tmp_path: Path, fmt: str) -> None:
+        data = _quality_config(include_assessment=True)
+        base = _write_json_config(tmp_path, data, "base.json")
+        override = tmp_path / ("quality.xlsx" if fmt == "excel" else "quality.json")
+        override.write_bytes(encode_document({"quality_assessments": []}, fmt))
+        with FileProvider(config_path=base, quality_path=str(override), platform=LocalPlatform()) as provider:
+            provider.initialize()
+            assert provider._data["quality_assessments"] == []
+            assert provider._data["quality_profiles"] == data["quality_profiles"]
+
+    def test_quality_override_mixed_formats_reads_workbook_under_the_override_root(
+        self, tmp_path: Path,
+    ) -> None:
+        data = _quality_config(include_assessment=True)
+        _write_json_config(tmp_path, data, "base.json")
+        quality = tmp_path / "quality"
+        (quality / "nested").mkdir(parents=True)
+        workbook = quality / "nested" / "assessments.xlsx"
+        workbook.write_bytes(encode_document({"quality_assessments": []}, "excel"))
+        edited = {**data["quality_profiles"][0], "checks": [
+            {**data["quality_profiles"][0]["checks"][0], "column": "new_id"},
+        ]}
+        _write_yaml_config(quality, {"quality_profiles": [edited]}, "profiles.yml")
+        policy = {**data["quality_policies"][0], "empty_selection": "reject"}
+        _write_json_config(quality, {"quality_policies": [policy]}, "policies.json")
+        platform = LocalPlatform()
+        with patch.object(platform, "read_bytes_under_base", wraps=platform.read_bytes_under_base) as read:
+            with FileProvider(metadata_base_path=str(tmp_path), quality_path=str(quality), platform=platform) as provider:
+                assert provider.get_dataflow_by_id("df-orders-stable").quality.enabled
+                assert provider._data["quality_assessments"] == []
+                assert provider._data["quality_profiles"] == [edited]
+                assert provider._data["quality_policies"] == [policy]
+            assert len(read.call_args_list) == 1
+            root, relative = read.call_args.args
+            assert Path(root) == quality
+            assert Path(relative) == Path("nested/assessments.xlsx")
+
+    def test_quality_override_xlsx_rejects_mixed_legacy_sections(self, tmp_path: Path) -> None:
+        base = _write_json_config(tmp_path, _quality_config(), "base.json")
+        workbook = tmp_path / "mixed.xlsx"
+        workbook.write_bytes(encode_document({"connections": [], "quality_assessments": []}, "excel"))
+        with pytest.raises(MetadataError, match="only Quality sections"):
+            with FileProvider(config_path=base, quality_path=str(workbook), platform=LocalPlatform()) as provider:
+                provider.initialize()
+
+    @pytest.mark.parametrize(("quality_override", "message"), [
+        ({"quality_policies": []}, "unknown policy"),
+        ({"connections": [], "quality_assessments": []}, "only Quality sections"),
+        ({"dataflows": []}, "quality_profiles"),
+        ({"quality_policies": {}}, "must be a list"),
+        ({
+            "$schema": "https://datacoolie.github.io/datacoolie/schema/0.2.0/metadata.schema.json",
+            "quality_assessments": [],
+        }, "requires schema 0.3.0"),
+    ])
+    def test_quality_override_validates_documents_and_final_references(
+        self, tmp_path: Path, quality_override: dict, message: str,
+    ) -> None:
+        base = _write_json_config(tmp_path, _quality_config(), "base.json")
+        override = _write_json_config(tmp_path, quality_override, "quality.json")
+        provider = FileProvider(config_path=base, quality_path=override, platform=LocalPlatform())
+        try:
+            with pytest.raises(MetadataError, match=message):
+                provider.initialize()
+        finally:
+            provider.close()
+
+    def test_quality_folder_reports_both_origins_of_duplicate_resources(self, tmp_path: Path) -> None:
+        data = _quality_config()
+        base = _write_json_config(tmp_path, data, "base.json")
+        quality = tmp_path / "quality"
+        quality.mkdir()
+        for name in ("first.json", "second.json"):
+            _write_json_config(quality, {"quality_profiles": data["quality_profiles"]}, name)
+        provider = FileProvider(config_path=base, quality_path=str(quality), platform=LocalPlatform())
+        try:
+            with pytest.raises(MetadataError, match="Duplicate Quality profile") as duplicate:
+                provider.initialize()
+            assert "first.json" in str(duplicate.value)
+            assert "second.json" in str(duplicate.value)
+        finally:
+            provider.close()
+
+    def test_quality_override_excludes_an_exact_primary_file_alias(self, tmp_path: Path, monkeypatch) -> None:
+        data = _quality_config()
+        base = _write_json_config(tmp_path, data, "base.json")
+        shard = _write_json_config(tmp_path, {"quality_profiles": data["quality_profiles"]}, "quality.json")
+        monkeypatch.chdir(tmp_path)
+        platform = LocalPlatform()
+        with patch.object(platform, "read_file", wraps=platform.read_file) as read_file:
+            with FileProvider(config_path=[base, shard], quality_path="quality.json", platform=platform) as provider:
+                provider.initialize()
+            assert sum(Path(call.args[0]).resolve() == Path(shard) for call in read_file.call_args_list) == 1
+
+    @pytest.mark.parametrize(("selected", "message"), [
+        ("missing", "Cannot read quality_path"), ("empty", "No JSON, YAML, or XLSX"),
+        ("quality.csv", "requires a JSON, YAML, or XLSX file"),
+    ])
+    def test_quality_override_rejects_a_missing_or_empty_input(
+        self, tmp_path: Path, selected: str, message: str,
+    ) -> None:
+        base = _write_json_config(tmp_path, _quality_config(), "base.json")
+        (tmp_path / "empty").mkdir()
+        (tmp_path / "quality.csv").touch()
+        provider = FileProvider(
+            config_path=base, quality_path=str(tmp_path / selected), platform=LocalPlatform(),
+        )
+        try:
+            with pytest.raises(MetadataError, match=message):
+                provider.initialize()
+        finally:
+            provider.close()
+
+    def test_disabled_quality_flow_does_not_resolve_refs(self, tmp_path: Path) -> None:
+        data = json.loads(json.dumps(MINIMAL_CONFIG))
+        data["dataflows"][0]["quality"] = {"enabled": False, "profile_ref": "missing"}
+        provider = FileProvider(
+            config_path=_write_json_config(tmp_path, data),
+            platform=LocalPlatform(),
+        )
+        try:
+            assert provider.get_dataflows()[0].quality.enabled is False
+        finally:
+            provider.close()
+
+    def test_quality_rejects_old_schema_marker_and_legacy_marker_is_ignored(
+        self, tmp_path: Path,
+    ) -> None:
+        quality = {"$schema": "https://datacoolie.github.io/datacoolie/schema/0.2.0/metadata.schema.json",
+                   **_quality_config()}
+        provider = FileProvider(
+            config_path=_write_json_config(tmp_path, quality),
+            platform=LocalPlatform(),
+        )
+        with pytest.raises(MetadataError, match="requires schema 0.3.0"):
+            provider.initialize()
+        provider.close()
+
+        legacy = {"$schema": "https://example.invalid/old-schema.json", **MINIMAL_CONFIG}
+        legacy_provider = FileProvider(
+            config_path=_write_json_config(tmp_path, legacy, "legacy.json"),
+            platform=LocalPlatform(),
+        )
+        try:
+            assert len(legacy_provider.get_connections(active_only=False)) == 2
+        finally:
+            legacy_provider.close()
+
+    def test_rejects_explicit_null_quality_on_dataflow(self, tmp_path: Path) -> None:
+        data = {
+            **MINIMAL_CONFIG,
+            "dataflows": [{**MINIMAL_CONFIG["dataflows"][0], "quality": None}],
+        }
+        provider = FileProvider(config_path=_write_json_config(tmp_path, data), platform=LocalPlatform())
+        try:
+            with pytest.raises(MetadataError, match="quality must be a non-null object"):
+                provider.initialize()
+        finally:
+            provider.close()
+
+    def test_preserves_quality_binding_on_dataflow(self, tmp_path: Path) -> None:
+        binding = {"enabled": True, "profile_ref": "profile", "policy_ref": "policy"}
+        data = {
+            **MINIMAL_CONFIG,
+            "dataflows": [{**MINIMAL_CONFIG["dataflows"][0], "quality": binding}],
+            "quality_profiles": [{
+                "name": "profile",
+                "checks": [{"name": "required", "type": "not_null", "column": "id"}],
+            }],
+            "quality_policies": [{
+                "name": "policy",
+                "actions": {"inline": {"action": "block"}},
+                "row_groups": [{
+                    "name": "required",
+                    "composition": {"all": ["required"]},
+                }],
+            }],
+        }
+        provider = FileProvider(config_path=_write_json_config(tmp_path, data), platform=LocalPlatform())
+        provider.initialize()
+        try:
+            assert provider.get_dataflows()[0].model_dump()["quality"] == binding
+        finally:
+            provider.close()
 
     def test_load_json_config(self, tmp_path: Path) -> None:
         path = _write_json_config(tmp_path, MINIMAL_CONFIG)
@@ -176,7 +453,7 @@ class TestFileProviderInit:
     def test_unwrapped_document_is_rejected(self, tmp_path: Path) -> None:
         path = _write_json_config(tmp_path, {"name": "not-a-section"})
         provider = FileProvider(config_path=path, platform=LocalPlatform())
-        with pytest.raises(MetadataError, match="must contain a connections"):
+        with pytest.raises(MetadataError, match="must contain one of these sections: connections"):
             provider.initialize()
 
     def test_schema_markers_are_ignored_by_runtime_provider(self, tmp_path: Path) -> None:
