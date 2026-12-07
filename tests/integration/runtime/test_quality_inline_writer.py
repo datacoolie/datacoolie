@@ -89,6 +89,17 @@ if "_worker" in sys.argv:
         if pair_fault == "quarantine_pre_commit_error" and branch == "quarantine":
             raise OSError("injected quarantine error before the native commit")
         result = original_sink(self, target, **kwargs)
+        if os.environ.get("C2_CPU_LIMIT_AFTER_COMMIT"):
+            import math
+            import resource
+            import signal
+
+            _, hard_limit = resource.getrlimit(resource.RLIMIT_CPU)
+            signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+            resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(time.process_time()) + 1, hard_limit))
+            (probe / "cpu-limit-armed").touch()
+            while True:
+                pass
         if pair_fault == "main_post_commit_error" and branch == "destination":
             raise OSError("injected main error after the native commit")
         if pair_fault == "quarantine_post_commit" and branch == "quarantine":
@@ -151,6 +162,22 @@ if "_worker" in sys.argv:
                     time.sleep(0.05)
 
         jsonl.put_immutable = put
+    if log_root := os.environ.get("C2_FAIL_V7_LOG_ROOT"):
+        from datacoolie.core.exceptions import PlatformError
+        from datacoolie.logging.configuration.constants import LogCategory, LogType
+        from datacoolie.platforms.local_platform import LocalPlatform
+
+        dataflow_logs = Path(log_root) / LogCategory.EXECUTION.value / LogType.DATAFLOW_RUN_LOG.value
+        original_upload = LocalPlatform.upload_file
+
+        def upload(self, local_path, dest, *, overwrite=False):
+            if Path(dest).is_relative_to(dataflow_logs):
+                with (probe / "v7-flush-failures").open("a", encoding="utf-8") as stream:
+                    print(dest, file=stream)
+                raise PlatformError("injected v7 dataflow log upload failure")
+            return original_upload(self, local_path, dest, overwrite=overwrite)
+
+        LocalPlatform.upload_file = upload
     if os.environ.get("C2_UNSIGNED_SOURCE"):
         from datacoolie.transformers.base import TransformerPipeline
 
@@ -315,6 +342,36 @@ def _wait_for(path, process):
         assert process.poll() is None, process.communicate(timeout=2)
         time.sleep(0.05)
     pytest.fail("native writer did not reach the post-commit fault point")
+
+
+def test_inline_writer_resource_limit_after_commit_requires_reconciliation(writer_case, probe, monkeypatch):
+    root, state_id, _, _, target, _ = writer_case
+    monkeypatch.setenv("C2_CPU_LIMIT_AFTER_COMMIT", "1")
+    launch_worker = inline_runner._launch_worker
+    exit_codes = []
+
+    def record_exit(*args, **kwargs):
+        exit_code = launch_worker(*args, **kwargs)
+        exit_codes.append(exit_code)
+        return exit_code
+
+    monkeypatch.setattr(inline_runner, "_launch_worker", record_exit)
+    assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
+    assert (probe / "cpu-limit-armed").is_file()
+    assert exit_codes == [-signal.SIGXCPU]
+
+    batch = _batch(root)
+    assert (batch / "invoked.json").is_file()
+    assert not (batch / "acknowledged.json").exists()
+    assert not (batch / "final.json").exists()
+    assert DeltaTable(target).version() == 1
+    assert _submit(writer_case) == {"disposition": "RECONCILE_REQUIRED"}
+    assert inline_runner.retry_result(root, state_id, "batch-1") == {"disposition": "RECONCILE_REQUIRED"}
+    assert exit_codes == [-signal.SIGXCPU]
+    assert len((probe / "source-calls").read_text().splitlines()) == 1
+    assert (probe / "writer-calls").read_text().splitlines() == ["destination"]
+    assert DeltaTable(target).version() == 1
+    assert sorted(pl.read_delta(target)["id"].to_list()) == [3, 3, 90]
 
 
 @pytest.mark.parametrize("kill_supervisor", [False, True])

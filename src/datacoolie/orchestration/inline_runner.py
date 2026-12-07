@@ -16,7 +16,7 @@ from uuid import uuid4
 from datacoolie.core.exceptions import DataCoolieError
 from datacoolie.core.models.quality import QualityTarget
 from datacoolie.engines._polars.quality_stage import qualification_snapshot
-from datacoolie.metadata import FileProvider
+from datacoolie.metadata import FileProvider, MetadataProviderStartupContext
 from datacoolie.orchestration.execution._inline_admission import InlineWriterAdmission
 from datacoolie.orchestration.execution._inline_branches import branch_evidence
 from datacoolie.orchestration.execution._inline_claims import (
@@ -284,6 +284,11 @@ def _worker(
     ext4_directory(stage)
     platform = LocalPlatform()
     provider = _FrozenFileProvider(metadata, contents, platform)
+    log_base_path = str(log_root) if log_root is not None else None
+    if log_base_path is not None:
+        # Bind Driver defaults before the lookup initializes the provider.
+        # Logger activation still follows source and output isolation checks.
+        provider.configure_context(MetadataProviderStartupContext(platform=platform, log_base_path=log_base_path))
     authored = deployment.settings.get("quarantine_default")
     selection = provider.get_inline_quality(deployment.settings["flow"],
                                             quarantine_default=QualityTarget(**authored) if authored is not None else None)
@@ -305,7 +310,7 @@ def _worker(
     has_delivery_projection = routed or sink is not None
     with DataCoolieDriver(
         engine=PolarsEngine(platform=platform), platform=platform, metadata_provider=provider,
-        config=DataCoolieRunConfig(retry_count=0), log_base_path=str(log_root) if log_root else None,
+        config=DataCoolieRunConfig(retry_count=0), log_base_path=log_base_path,
     ) as driver:
         admission = InlineWriterAdmission(deployment, directory, descriptors, claim, driver._create_destination_writer)
         runtime = driver._qualify_inline_quality(

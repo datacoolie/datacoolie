@@ -6,12 +6,15 @@ import json
 import os
 import signal
 import subprocess
+from pathlib import Path
 
 import polars as pl
 import pytest
 from deltalake import DeltaTable
+from jsonschema import Draft202012Validator, FormatChecker
 
 from datacoolie.core.models.connection import Connection
+from datacoolie.logging.configuration.constants import LogCategory, LogType
 from datacoolie.orchestration import inline_runner
 from datacoolie.orchestration.execution import _inline_claims as claims
 from datacoolie.quality.results import validate_bundle
@@ -81,6 +84,72 @@ def test_inline_observe_block_best_effort_confirms_terminal(writer_case, probe, 
     assert run["overall_verdict"] == final["verdict"]
     assert run["action_outcome"] == final["action_outcome"]
     assert bundle.payload_digest == reply["delivery"]["receipt"]["payload_digest"]
+
+
+def test_inline_best_effort_with_v7_logging(writer_case, probe):
+    root, state_id, metadata, stage, _, _ = writer_case
+    sink = _configure(writer_case, "observe")
+    log_root = root.parent / "logs"
+    log_root.mkdir()
+
+    reply = inline_runner.submit(root, state_id, "batch-1", metadata, stage, timeout=35,
+                                 recovery_root=sink.recovery_root, log_root=log_root)
+    assert reply["disposition"] == "FINAL"
+    assert reply["child_exit_code"] == 0
+    final = reply["final"]
+    _assert_business(writer_case, probe, final, "observe")
+    delivery = reply["delivery"]
+    assert delivery["status"] == delivery["receipt"]["status"] == "CONFIRMED"
+    execution_logs = log_root / LogCategory.EXECUTION.value
+    dataflow_log, = (execution_logs / LogType.DATAFLOW_RUN_LOG.value).rglob("*.json")
+    record = json.loads(dataflow_log.read_bytes())
+    schema = Path(__file__).parents[2] / "fixtures/logging/v7/schema.json"
+    Draft202012Validator(json.loads(schema.read_bytes()), format_checker=FormatChecker()).validate(record)
+    assert record["log_schema_version"] == 7
+    assert record["dataflow_run_id"] == final["dataflow_run_id"]
+    assert not (probe / "v7-flush-failures").exists()
+
+
+def test_inline_best_effort_survives_v7_log_flush_failure(writer_case, probe, monkeypatch):
+    root, state_id, metadata, stage, _, _ = writer_case
+    sink = _configure(writer_case, "observe")
+    log_root = root.parent / "logs"
+    log_root.mkdir()
+    monkeypatch.setenv("C2_FAIL_V7_LOG_ROOT", str(log_root))
+
+    def submit():
+        return inline_runner.submit(root, state_id, "batch-1", metadata, stage, timeout=35,
+                                    recovery_root=sink.recovery_root, log_root=log_root)
+
+    reply = submit()
+    assert reply["disposition"] == "FINAL"
+    assert reply["child_exit_code"] == 0
+    assert (probe / "v7-flush-failures").read_text().splitlines()
+    dataflow_logs = log_root / LogCategory.EXECUTION.value / LogType.DATAFLOW_RUN_LOG.value
+    assert not list(dataflow_logs.rglob("*.json"))
+    schema = Path(__file__).parents[2] / "fixtures/logging/v7/schema.json"
+    validator = Draft202012Validator(json.loads(schema.read_bytes()), format_checker=FormatChecker())
+    records = [json.loads(line) for path in log_root.rglob("*.json") for line in path.read_bytes().splitlines()]
+    assert any(record["_type"] == "job_run_log" for record in records)
+    for record in records:
+        validator.validate(record)
+        assert record["log_schema_version"] == 7
+
+    final = reply["final"]
+    batch = _batch(root)
+    _assert_business(writer_case, probe, final, "observe")
+    assert json.loads((batch / "final.json").read_bytes()) == final
+    assert inline_runner.inspect_batch(root, state_id, "batch-1")["final"] == final
+    delivery = reply["delivery"]
+    assert delivery["status"] == delivery["receipt"]["status"] == "CONFIRMED"
+    bundle, = sink.read(delivery["part_id"]).bundles
+    run, *_ = validate_bundle(bundle.payload)
+    assert run["quality_run_id"] == final["quality_run_id"]
+    assert run["overall_verdict"] == final["verdict"] == "FAIL"
+    assert bundle.payload_digest == delivery["receipt"]["payload_digest"]
+
+    assert submit() == {"disposition": "ALREADY_FINAL", "final": final, "delivery": delivery}
+    _assert_business(writer_case, probe, final, "observe")
 
 
 @pytest.mark.parametrize("action", ["observe", "block"])

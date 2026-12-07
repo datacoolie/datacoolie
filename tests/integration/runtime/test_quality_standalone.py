@@ -351,3 +351,56 @@ def test_runner_exit_codes_and_log_preflight(case):
     assert proc.returncode == 2
     assert outcome["technical_error_code"] == "QUALITY_PATH_OVERLAP"
     assert not (case / "quality_run_log").exists()
+    strict = _metadata(case, mode="require_confirmed")
+    proc, outcome = _runner(strict, version=0, fail=True)
+    assert proc.returncode == 2, proc.stderr
+    assert outcome == {"technical_error_code": "QUALITY_STRICT_PUBLICATION_UNSUPPORTED"}
+    assert not (strict.parent / "recovery").exists()
+    assert not (strict.parent / "results").exists()
+
+
+@LINUX
+@pytest.mark.parametrize(("opt_in", "expected_exit"), [(False, 0), (True, 4)], ids=["default", "opt-in"])
+def test_runner_best_effort_delivery_failure_preserves_policy_exit(case, monkeypatch, opt_in, expected_exit):
+    metadata = _metadata(case, mode="best_effort")
+    root = metadata.parent
+    state = root / "watermarks"
+    state.mkdir()
+    (state / "marker").write_bytes(b"unchanged")
+    before = _contents(case), _contents(state)
+
+    instrumentation = root / "instrumentation"
+    instrumentation.mkdir()
+    fault_marker = instrumentation / "envelope-failed"
+    (instrumentation / "sitecustomize.py").write_text(
+        f"""
+from pathlib import Path
+from datacoolie.quality.results import jsonl
+
+put_immutable = jsonl.put_immutable
+
+def fail_envelope(path, contents):
+    if path.parent == Path({str(root / 'recovery')!r}) and path.suffix == ".part":
+        Path({str(fault_marker)!r}).touch()
+        raise OSError("injected Standalone recovery envelope write failure")
+    return put_immutable(path, contents)
+
+jsonl.put_immutable = fail_envelope
+""",
+        encoding="utf-8",
+    )
+    paths = (str(instrumentation), os.environ.get("PYTHONPATH"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, paths)))
+
+    proc, outcome = _runner(metadata, version=0, fail=opt_in)
+    assert proc.returncode == expected_exit, proc.stderr
+    assert fault_marker.is_file()
+    assert outcome["evaluation_status"] == "COMPLETED"
+    assert outcome["verdict"] == outcome["result"][0]["overall_verdict"] == "FAIL"
+    assert outcome["technical_error_code"] is None
+    assert outcome["receipt"]["status"] == "FAILED"
+    assert outcome["receipt"]["error_code"] == "PART_STATE_WRITE"
+    assert outcome["part_id"] is None
+    assert not list((root / "recovery").glob("*.part"))
+    assert not list((root / "results" / "manifests").glob("*.json"))
+    assert before == (_contents(case), _contents(state))
