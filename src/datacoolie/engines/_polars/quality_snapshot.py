@@ -16,7 +16,7 @@ from deltalake.exceptions import DeltaError, TableNotFoundError
 from datacoolie.core.exceptions import EngineError
 from datacoolie.core.models.quality import QualityPolicy, QualityProfile
 from datacoolie.engines.contracts.quality import QualityEvaluation, QualityMode
-from datacoolie.quality._semantics import EvaluationFacts
+from datacoolie.quality import EvaluationFacts
 
 
 @dataclass(frozen=True, slots=True)

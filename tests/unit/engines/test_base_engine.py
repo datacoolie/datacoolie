@@ -294,10 +294,18 @@ class BlockNativeBackends(MetaPathFinder):
 sys.meta_path.insert(0, BlockNativeBackends())
 from datacoolie.engines import BaseEngine
 from datacoolie.engines.contracts.quality import QualityEvaluation
-from datacoolie.quality import EvaluationFacts
+from datacoolie.quality import CheckFact, EvaluationFacts, RowCensus, semantics
 
 assert get_type_hints(BaseEngine.evaluate_quality)['return'] is QualityEvaluation
 assert get_type_hints(QualityEvaluation)['facts'] is EvaluationFacts
+assert semantics.CheckFact is CheckFact
+assert semantics.EvaluationFacts is EvaluationFacts
+assert semantics.RowCensus is RowCensus
+assert set(semantics.__all__) == {
+    'CheckFact', 'EvaluationFacts', 'RowCensus', 'RowCheck',
+    'bind_checks', 'count_fact', 'evaluate_policy', 'row_check_fact',
+}
+assert all(callable(getattr(semantics, name)) for name in semantics.__all__)
 """
         result = subprocess.run(
             [sys.executable, "-B", "-c", script], cwd=product_root, env=environment,
