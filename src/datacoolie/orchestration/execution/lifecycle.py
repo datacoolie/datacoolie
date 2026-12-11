@@ -318,7 +318,6 @@ def apply_attempt_result(
             transform=_copy_phase_evidence(attempt_result.transform),
             destination=_copy_phase_evidence(attempt_result.destination),
             watermark=_copy_phase_evidence(attempt_result.watermark),
-            quality=copy.deepcopy(attempt_result.quality),
         )
         emit_safely(
             logger,

@@ -15,7 +15,6 @@ from datacoolie.utils.identity import is_usable_identifier, name_to_uuid, normal
 
 from datacoolie.core.models.base import CompatModel, _parse_json_object
 from datacoolie.core.models.destination import Destination, PartitionColumn
-from datacoolie.core.models.quality import QualityFlowBinding
 from datacoolie.core.models.source import Source
 from datacoolie.core.models.transform import Transform
 
@@ -40,7 +39,6 @@ class DataFlow(CompatModel):
     is_active: bool = True
     transform: Transform = field(default_factory=Transform)
     configure: Dict[str, Any] = field(default_factory=dict)
-    quality: QualityFlowBinding | None = None
 
     @classmethod
     def _derive_dataflow_id_from_name(cls, values: Any) -> Any:
@@ -80,9 +78,6 @@ class DataFlow(CompatModel):
         self.dataflow_id = values.get("dataflow_id")
         self.processing_mode = self._normalise_mode(self.processing_mode)
         self.configure = self._parse_configure(self.configure)
-        # dataclasses.replace supplies defaults for fields absent from metadata.
-        if self.quality is None:
-            self.model_fields_set.discard("quality")
         self.validate()
 
     # -- validation ---------------------------------------------------------
@@ -93,8 +88,6 @@ class DataFlow(CompatModel):
         Called automatically in ``__post_init__`` to fail fast at
         metadata load time.
         """
-        if self.quality is not None and not isinstance(self.quality, QualityFlowBinding):
-            raise ConfigurationError("quality must be a non-null object", details={"field": "quality"})
         if self.destination.replace_by_watermark:
             if not self.source.date_backward:
                 raise ConfigurationError(
@@ -108,12 +101,6 @@ class DataFlow(CompatModel):
                     f"got {self.load_type!r}",
                     details={"dataflow": self.name or self.dataflow_id},
                 )
-
-    def model_dump(self) -> Dict[str, Any]:
-        values = super().model_dump()
-        if self.quality is None:
-            del values["quality"]
-        return values
 
     # -- convenience proxies ------------------------------------------------
 

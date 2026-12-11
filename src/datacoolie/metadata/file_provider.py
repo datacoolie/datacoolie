@@ -55,7 +55,7 @@ Supported formats
             data_type: DATE
             format: yyyy-MM-dd
 
-**Excel (.xlsx)** — flat workbook with one or more supported metadata sheets
+**Excel (.xlsx)** — flat workbook with one or more of three supported sheets
 (legacy ``.xls`` is not supported):
 
 *connections* sheet — one row per connection:
@@ -109,22 +109,18 @@ specified, its section **replaces** the same section from the primary file.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
 
 from datacoolie.core.constants import WATERMARK_FILE_NAME
 from datacoolie.core.exceptions import ConfigurationError, MetadataError, PlatformError, WatermarkError
 from datacoolie.core.models.connection import Connection
 from datacoolie.core.models.dataflow import DataFlow
-from datacoolie.core.models.quality import QualityTarget
 from datacoolie.core.models.transform import SchemaHint
 from datacoolie.metadata.base import BaseMetadataProvider
 from datacoolie.metadata.contracts.context import MetadataProviderStartupContext
 from datacoolie.metadata.documents.parsers import (
     METADATA_SECTION_KEYS,
-    QUALITY_SECTION_KEYS,
     SUPPORTED_METADATA_SUFFIXES,
-    has_quality_metadata,
     parse_json_document,
     parse_yaml_document,
     validate_document,
@@ -135,19 +131,10 @@ from datacoolie.metadata.documents.mapping import (
     build_dataflows,
     build_grouped_schema_hints,
 )
-from datacoolie.metadata.documents.quality import (
-    ResolvedInlineQuality,
-    ResolvedQualityAssessment,
-    build_quality_metadata,
-    select_inline_quality,
-    select_quality_assessment,
-    validate_quality_schema_markers,
-)
 from datacoolie.metadata.resolution.schema_hints import (
     select_schema_hints,
 )
 from datacoolie.platforms.base import BasePlatform
-from datacoolie.utils.identity import normalize_workspace_id
 from datacoolie.utils.path_utils import (
     join_path,
     normalize_path,
@@ -180,9 +167,6 @@ class FileProvider(BaseMetadataProvider):
         schema_hints_path: Optional separate file that provides the
             ``schema_hints`` list.  Overrides any ``schema_hints`` section
             in *config_path* when supplied.
-        quality_path: Optional JSON, YAML, or XLSX file or directory of Quality shards.
-            Each Quality section present in this input replaces that section
-            in the main metadata. An empty list clears its section.
         watermark_base_path: Optional root directory for watermark files.
             When omitted, a Driver may bind a runtime state/log-derived path;
             standalone metadata access remains valid until a watermark
@@ -200,7 +184,6 @@ class FileProvider(BaseMetadataProvider):
         metadata_base_path: Optional[str] = None,
         connections_path: Optional[str] = None,
         schema_hints_path: Optional[str] = None,
-        quality_path: Optional[str] = None,
         watermark_base_path: Optional[str] = None,
         sql_base_path: str | Sequence[str] | None = None,
         enable_cache: bool = True,
@@ -224,7 +207,6 @@ class FileProvider(BaseMetadataProvider):
         for option_name, option_value in (
             ("connections_path", connections_path),
             ("schema_hints_path", schema_hints_path),
-            ("quality_path", quality_path),
         ):
             if option_value is not None and not str(option_value).strip():
                 raise ConfigurationError(
@@ -240,7 +222,6 @@ class FileProvider(BaseMetadataProvider):
             if schema_hints_path is not None
             else None
         )
-        self._quality_path = normalize_path(str(quality_path).strip()) if quality_path is not None else None
         self._platform = platform
         if watermark_base_path is not None and not str(watermark_base_path).strip():
             raise ConfigurationError("watermark_base_path must be a non-empty path when supplied")
@@ -535,14 +516,6 @@ class FileProvider(BaseMetadataProvider):
             if not path.lower().endswith(supported):
                 continue
             relative = self._metadata_relative_path(path)
-            if relative and any(
-                part.casefold() == "environments"
-                for part in relative.replace("\\", "/").split("/")
-            ):
-                # Project environment overlays are resolved by Project before
-                # the provider receives a selected immutable artifact. A raw
-                # FileProvider never recursively imports environment trees.
-                continue
             if path in overlay_paths or (
                 relative is not None and relative in overlay_relative_paths
             ):
@@ -556,9 +529,9 @@ class FileProvider(BaseMetadataProvider):
             paths.append(path)
         return sorted(set(paths), key=lambda value: (value.casefold(), value))
 
-    def _metadata_relative_path(self, path: str, *, base_path: str | None = None) -> Optional[str]:
+    def _metadata_relative_path(self, path: str) -> Optional[str]:
         """Return a discovered file's relative path for scoped platform reads."""
-        base = base_path or self._metadata_base_path
+        base = self._metadata_base_path
         if not base:
             return None
         platform = self._require_platform()
@@ -569,29 +542,23 @@ class FileProvider(BaseMetadataProvider):
             # Discovery rejects an out-of-root result before loading a shard.
             return None
 
-    def _read_metadata_text(self, path: str, *, base_path: str | None = None) -> str:
+    def _read_metadata_text(self, path: str) -> str:
         """Read a metadata text file without escaping a selected folder root."""
         platform = self._require_platform()
-        if base_path is not None:
-            relative = platform.relative_path_under_base(base_path, path)
-            return platform.read_file_under_base(base_path, relative)
         relative = self._metadata_relative_path(path)
         if relative and self._metadata_base_path:
             return platform.read_file_under_base(self._metadata_base_path, relative)
         return platform.read_file(path)
 
-    def _read_metadata_bytes(self, path: str, *, base_path: str | None = None) -> bytes:
+    def _read_metadata_bytes(self, path: str) -> bytes:
         """Read metadata bytes through an optional canonical root guard."""
         platform = self._require_platform()
-        if base_path is not None:
-            relative = platform.relative_path_under_base(base_path, path)
-            return platform.read_bytes_under_base(base_path, relative)
         relative = self._metadata_relative_path(path)
         if relative and self._metadata_base_path:
             return platform.read_bytes_under_base(self._metadata_base_path, relative)
         return platform.read_bytes(path)
 
-    def _load_file(self, path: str, *, base_path: str | None = None) -> Dict[str, Any]:
+    def _load_file(self, path: str) -> Dict[str, Any]:
         """Load and parse a single YAML, JSON, or Excel file.
 
         All reads go through the platform.  Excel is parsed from bytes so
@@ -611,7 +578,7 @@ class FileProvider(BaseMetadataProvider):
             )
         if path_lower.endswith(".xlsx"):
             try:
-                raw_bytes = self._read_metadata_bytes(path, base_path=base_path)
+                raw_bytes = self._read_metadata_bytes(path)
             except MetadataError:
                 raise
             except Exception as exc:
@@ -624,7 +591,7 @@ class FileProvider(BaseMetadataProvider):
                 raise MetadataError(f"Cannot parse metadata config: {path}") from exc
 
         try:
-            raw = self._read_metadata_text(path, base_path=base_path)
+            raw = self._read_metadata_text(path)
         except Exception as exc:
             raise MetadataError(f"Cannot read metadata config: {path}") from exc
 
@@ -643,50 +610,6 @@ class FileProvider(BaseMetadataProvider):
         except Exception as exc:
             raise MetadataError(f"Cannot parse metadata config: {path}") from exc
 
-    def _quality_override_files(self) -> tuple[list[str], str | None]:
-        path = self._quality_path
-        if path is None:
-            return [], None
-        platform = self._require_platform()
-        supported = SUPPORTED_METADATA_SUFFIXES
-        try:
-            if platform.file_exists(path):
-                if path.lower().endswith(supported):
-                    return [path], None
-                raise MetadataError(f"quality_path requires a JSON, YAML, or XLSX file: {path}")
-            entries = platform.list_files(path, recursive=True)
-        except MetadataError:
-            raise
-        except Exception as exc:
-            raise MetadataError(f"Cannot read quality_path: {path}") from exc
-        paths = {
-            normalize_path(entry.path) for entry in entries
-            if entry.path.lower().endswith(supported)
-        }
-        if not paths:
-            raise MetadataError(f"No JSON, YAML, or XLSX metadata files found in quality_path: {path}")
-        return sorted(paths, key=lambda value: (value.casefold(), value)), path
-
-    def _exclude_quality_overrides(
-        self, paths: list[str], quality_files: list[str], quality_root: str | None,
-    ) -> list[str]:
-        if quality_root is not None:
-            return [
-                path for path in paths if self._metadata_relative_path(path, base_path=quality_root) is None
-            ]
-        if not quality_files:
-            return paths
-        selected = quality_files[0]
-        parent = parent_path(selected)
-        selected_relative = self._metadata_relative_path(selected, base_path=parent)
-        return [
-            path for path in paths
-            if path != selected and (
-                selected_relative is None
-                or self._metadata_relative_path(path, base_path=parent) != selected_relative
-            )
-        ]
-
     def _load_config(self) -> None:
         """Load exact files or deterministic metadata-folder shards.
 
@@ -695,25 +618,19 @@ class FileProvider(BaseMetadataProvider):
         section.  Explicit section paths replace the corresponding discovered
         section after the folder merge.
         """
-        quality_files, quality_root = self._quality_override_files()
         if self._config_paths:
             paths = list(self._config_paths)
         else:
             paths = self._discover_metadata_files()
-        paths = self._exclude_quality_overrides(paths, quality_files, quality_root)
-        if not paths and not quality_files:
+        if not paths:
             raise MetadataError("No supported metadata files found")
 
         merged: Dict[str, Any] = {}
         self._metadata_origins = {}
-        markers: list[tuple[Any, str]] = []
         section_keys = set(METADATA_SECTION_KEYS)
-        quality_keys = set(QUALITY_SECTION_KEYS)
         for path in paths:
-            raw_document = self._load_file(path)
-            markers.extend((marker, path) for marker in self._schema_markers(raw_document))
             document = validate_document(
-                raw_document,
+                self._load_file(path),
                 path,
                 section_keys=section_keys,
             )
@@ -735,10 +652,8 @@ class FileProvider(BaseMetadataProvider):
             (self._schema_hints_path, "schema_hints"),
         ):
             if path:
-                raw_overlay = self._load_file(path)
-                markers.extend((marker, path) for marker in self._schema_markers(raw_overlay))
                 overlay = validate_document(
-                    raw_overlay,
+                    self._load_file(path),
                     path,
                     section_keys=section_keys,
                     required_section=section,
@@ -752,31 +667,9 @@ class FileProvider(BaseMetadataProvider):
                     if isinstance(item, dict):
                         self._metadata_origins[id(item)] = path
 
-        quality_overrides: dict[str, list[Any]] = {}
-        for path in quality_files:
-            raw_override = self._load_file(path, base_path=quality_root)
-            markers.extend((marker, path) for marker in self._schema_markers(raw_override))
-            override = validate_document(raw_override, path, section_keys=quality_keys)
-            if (section_keys - quality_keys).intersection(override):
-                raise MetadataError(f"quality_path documents must contain only Quality sections: {path}")
-            for section in QUALITY_SECTION_KEYS:
-                if section not in override:
-                    continue
-                values = override[section]
-                quality_overrides.setdefault(section, []).extend(values)
-                for item in values:
-                    if isinstance(item, dict):
-                        self._metadata_origins[id(item)] = path
-        merged.update(quality_overrides)
-
-        quality_present = has_quality_metadata(merged)
-        validate_quality_schema_markers(markers, quality_present=quality_present)
-
         merged.setdefault("connections", [])
         merged.setdefault("dataflows", [])
         merged.setdefault("schema_hints", [])
-        for section in QUALITY_SECTION_KEYS:
-            merged.setdefault(section, [])
         from datacoolie.utils.identity import normalize_document_workspace
 
         try:
@@ -793,16 +686,6 @@ class FileProvider(BaseMetadataProvider):
         self._config_loaded = True
         self._all_connections_cache = None
         self._all_dataflows_cache = None
-
-    @staticmethod
-    def _schema_markers(document: Dict[str, Any]) -> list[Any]:
-        markers: list[Any] = []
-        if "$schema" in document:
-            markers.append(document["$schema"])
-        wrapper = document.get("metadata")
-        if isinstance(wrapper, dict) and "$schema" in wrapper:
-            markers.append(wrapper["$schema"])
-        return markers
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -966,36 +849,6 @@ class FileProvider(BaseMetadataProvider):
     # Abstract method implementations
     # ------------------------------------------------------------------
 
-    def get_quality_assessment(self, name: str, *, workspace_id: str | None = None) -> ResolvedQualityAssessment:
-        """Resolve one detached Standalone assessment from the loaded document."""
-        with self._lifecycle_lock:
-            self.initialize()
-            connections = self._build_connections(active_only=False)
-            quality = build_quality_metadata(
-                self._data, connections=connections, dataflows=self._build_dataflows(active_only=False),
-                origins=self._metadata_origins,
-            )
-            return deepcopy(select_quality_assessment(quality, connections, name, normalize_workspace_id(workspace_id)))
-
-    def quality_protected_paths(self) -> tuple[str, ...]:
-        """Return metadata inputs and ETL state locations for output isolation."""
-        return tuple(path for path in (
-            self._metadata_base_path, self._artifact_base_path, self._watermark_base_path,
-            *self._config_paths, self._connections_path, self._schema_hints_path, self._quality_path,
-        ) if path)
-
-    def get_inline_quality(self, dataflow_id: str, *, quarantine_default: QualityTarget | None = None) -> ResolvedInlineQuality:
-        """Resolve an enabled flow and its Quality binding from one loaded document."""
-        with self._lifecycle_lock:
-            self.initialize()
-            connections = self._build_connections(active_only=False)
-            dataflows = self._build_dataflows(active_only=False)
-            quality = build_quality_metadata(
-                self._data, connections=connections, dataflows=dataflows, origins=self._metadata_origins,
-            )
-            return deepcopy(select_inline_quality(quality, connections, dataflows, dataflow_id,
-                                                  quarantine_default=quarantine_default))
-
     def _bulk_load(
         self,
     ) -> Tuple[
@@ -1012,12 +865,6 @@ class FileProvider(BaseMetadataProvider):
         self._ensure_config_loaded()
         connections = self._build_connections(active_only=False)
         dataflows = self._build_dataflows(active_only=False)
-        build_quality_metadata(
-            self._data,
-            connections=connections,
-            dataflows=dataflows,
-            origins=self._metadata_origins,
-        )
 
         # Parse schema hints through the shared selector/validator.  This
         # keeps bulk cache population identical to direct cache-disabled reads.

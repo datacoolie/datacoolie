@@ -119,30 +119,6 @@ you need easier spreadsheet editing:
 Flat values are merged into the `transform` object. JSON cells must contain
 valid JSON; list cells accept a JSON array or a comma-separated string.
 
-### Quality workbooks
-
-Open Quality workbooks with DataCoolie 0.3.0 or later. A workbook can include
-only Quality sheets or include the usual `connections`, `dataflows`, and
-`schema_hints` sheets alongside them. Use one row per Quality resource.
-
-| Sheet | Columns containing JSON text |
-|---|---|
-| `quality_profiles` | `checks` |
-| `quality_policies` | `row_groups`, `aggregate`, `overall`, `actions`, `publication` |
-| `quality_assessments` | `target`, `selection` |
-| `dataflows` | `quality`, for example `{"enabled":false}` |
-
-Use text cells for Quality names and references. In the `workspace_id`
-column of a Quality sheet, use a JSON string such as `"sales"`, `null` for
-explicit null, or a blank cell to omit the field. A header-only Quality
-sheet represents `[]`. Omit the sheet to leave the section absent.
-Use literal cells for all Quality fields and keep each JSON value in one cell.
-
-To pin the metadata schema, use a sheet named `_metadata` with headers
-`key` and `value` and one row containing `$schema` and the versioned schema
-URL. Older readers can ignore the new sheets, so use a compatible reader
-for the selected workbook or artifact.
-
 ## Loading one file
 
 ```python
@@ -284,28 +260,6 @@ the explicit file path rather than ignoring it.
 
 `connections_path` and `schema_hints_path` remain explicit section overrides;
 they replace the discovered section rather than being appended twice.
-
-## Override Quality sections
-
-Use `quality_path` when a separate file or directory supplies replacements
-for `quality_profiles`, `quality_policies`, or `quality_assessments`.
-
-```python
-provider = FileProvider(
-    metadata_base_path="metadata",
-    quality_path="overrides/quality",
-    platform=platform,
-)
-```
-
-A directory supplies JSON, YAML, and XLSX shards recursively. An XLSX override
-contains only Quality sections and may include `_metadata`. FileProvider
-combines the shards, then replaces each Quality section present in the override. An
-omitted section keeps its original entries and an explicit empty list clears
-the section. FileProvider resolves references from the combined metadata.
-Keep inline bindings in `dataflows[].quality`. Files selected by
-`quality_path` are loaded only as overrides, including paths under the main
-metadata directory.
 
 ## Choose a file format
 
