@@ -2228,30 +2228,6 @@ you need easier spreadsheet editing:
 Flat values are merged into the `transform` object. JSON cells must contain
 valid JSON; list cells accept a JSON array or a comma-separated string.
 
-### Quality workbooks
-
-Open Quality workbooks with DataCoolie 0.3.0 or later. A workbook can include
-only Quality sheets or include the usual `connections`, `dataflows`, and
-`schema_hints` sheets alongside them. Use one row per Quality resource.
-
-| Sheet | Columns containing JSON text |
-|---|---|
-| `quality_profiles` | `checks` |
-| `quality_policies` | `row_groups`, `aggregate`, `overall`, `actions`, `publication` |
-| `quality_assessments` | `target`, `selection` |
-| `dataflows` | `quality`, for example `{"enabled":false}` |
-
-Use text cells for Quality names and references. In the `workspace_id`
-column of a Quality sheet, use a JSON string such as `"sales"`, `null` for
-explicit null, or a blank cell to omit the field. A header-only Quality
-sheet represents `[]`. Omit the sheet to leave the section absent.
-Use literal cells for all Quality fields and keep each JSON value in one cell.
-
-To pin the metadata schema, use a sheet named `_metadata` with headers
-`key` and `value` and one row containing `$schema` and the versioned schema
-URL. Older readers can ignore the new sheets, so use a compatible reader
-for the selected workbook or artifact.
-
 ## Loading one file
 
 ```python
@@ -2393,28 +2369,6 @@ the explicit file path rather than ignoring it.
 
 `connections_path` and `schema_hints_path` remain explicit section overrides;
 they replace the discovered section rather than being appended twice.
-
-## Override Quality sections
-
-Use `quality_path` when a separate file or directory supplies replacements
-for `quality_profiles`, `quality_policies`, or `quality_assessments`.
-
-```python
-provider = FileProvider(
-    metadata_base_path="metadata",
-    quality_path="overrides/quality",
-    platform=platform,
-)
-```
-
-A directory supplies JSON, YAML, and XLSX shards recursively. An XLSX override
-contains only Quality sections and may include `_metadata`. FileProvider
-combines the shards, then replaces each Quality section present in the override. An
-omitted section keeps its original entries and an explicit empty list clears
-the section. FileProvider resolves references from the combined metadata.
-Keep inline bindings in `dataflows[].quality`. Files selected by
-`quality_path` are loaded only as overrides, including paths under the main
-metadata directory.
 
 ## Choose a file format
 
@@ -4084,7 +4038,7 @@ Create a sandbox lakehouse, attach it as the notebook's default lakehouse, and
 choose a runtime compatible with Python `>=3.11,<4.0`. Install a matching release:
 
 ```python
-%pip install "datacoolie==0.3.0"
+%pip install "datacoolie==0.2.0"
 ```
 
 For an unpublished checkout, install its matching wheel. Fabric supplies
@@ -4257,7 +4211,7 @@ not provide Spark UC table semantics. See [engine selection](https://datacoolie.
 For classic notebook installation:
 
 ```python
-%pip install "datacoolie==0.3.0"
+%pip install "datacoolie==0.2.0"
 ```
 
 Use a matching wheel for an unpublished checkout. Managed compute supplies
@@ -4430,7 +4384,7 @@ Attach the matching `datacoolie[aws]` package to the job. For an available
 published release, the job argument value is:
 
 ```text
---additional-python-modules = datacoolie[aws]==0.3.0
+--additional-python-modules = datacoolie[aws]==0.2.0
 ```
 
 Use the matching wheel plus resolved dependencies for an unpublished checkout.
@@ -4641,7 +4595,7 @@ operation. `--version` is root-only and must appear with no command.
 `build` or `metadata convert`. Every JSON response uses the same envelope:
 
 ```json
-{"schema_version": 1, "datacoolie_version": "0.3.0", "ok": true, "data": {}}
+{"schema_version": 1, "datacoolie_version": "0.2.0", "ok": true, "data": {}}
 ```
 
 Validation report fields are carried inside `data`; the Python validation API
@@ -4705,7 +4659,7 @@ commands even when JSON was requested. Other JSON failures use:
 ```json
 {
   "schema_version": 1,
-  "datacoolie_version": "0.3.0",
+  "datacoolie_version": "0.2.0",
   "ok": false,
   "data": null,
   "error": {"code": "validation.failed", "message": "..."}
@@ -4966,11 +4920,9 @@ Component roots must be relative, must not contain a drive or URI scheme, must
 not overlap one another, and must not start with `.builds`, `.runtime`,
 `.releases`, or `runners` (these are reserved for generated/runtime state and
 project tooling). Metadata files may be named freely, including
-shards in nested folders, as long as their contents use section wrappers such as
+shards in nested folders, as long as their contents use the section wrappers
 `{"connections": [...]}`, `{"dataflows": [...]}`, or
-`{"schema_hints": [...]}`. Quality metadata uses the
-[schema 0.3.0 sections](https://datacoolie.github.io/datacoolie/guide/metadata/#author-quality-metadata).
-`metadata/environments/<env>.json` is reserved for
+`{"schema_hints": [...]}`. `metadata/environments/<env>.json` is reserved for
 the environment overlay and is not loaded as common metadata.
 
 `dc init` declares `metadata`, `sql`, and `functions` with these defaults and
@@ -5019,12 +4971,6 @@ The output setting can be committed in `datacoolie.yml` or overridden for one
 
 Supported formats are JSON, YAML, and XLSX. YAML output requires the `cli`
 extra; XLSX output requires `datacoolie[metadata-excel]`.
-Quality metadata can round-trip through XLSX with DataCoolie 0.3.0. Builds
-keep `dataflows[].quality` and the three Quality sections through the
-[workbook layout](https://datacoolie.github.io/datacoolie/guide/providers/file/#quality-workbooks). For an unrepresentable
-projection, `dc metadata convert` and `dc build` report an error before
-replacing the output or publishing the build. Keep project-owned `extensions`
-in a JSON or YAML shard.
 
 ### Environment overlays
 
@@ -5046,20 +4992,13 @@ groups and dataflow-local `transform.schema_hints`, which merge by
 `column_name`. Duplicate identities are errors.
 
 Patches run before section entries are merged. Each patch has exactly
-`match: {type, where}` and a non-empty `patch`. The type can be
-`connections`, `dataflows`, or `schema_hints`. Projects using metadata schema
-`0.3.0` can also target `quality_profiles`, `quality_policies`, and
-`quality_assessments`. `where` uses nested equality
+`match: {type, where}` and a non-empty `patch`; `type` is one of
+`connections`, `dataflows`, or `schema_hints`. `where` uses nested equality
 with AND semantics and must not contain arrays or empty objects. Matching is
 against a canonical pre-patch snapshot for each patch, patches are applied in
 file order, and zero matches fail validation. Identity fields cannot be
 changed, including `workspace_id`, and there is no deletion operator. A name
 selector matching multiple connections/dataflows fails; supply workspace and ID.
-
-Quality resources match by exact name and workspace. An override replaces
-each supplied array in full, including checks and composition children.
-To change a flow's quarantine destination, supply the complete new binding.
-Use compatible schema markers in common metadata and its environment overlay.
 
 For example, a common connection can keep its identity while changing only a
 production database, and a dataflow can replace one nested filter:
@@ -5306,11 +5245,9 @@ the Driver.
 Use `dc build --dry-run --format json` to inspect the exact local decisions
 before writing anything. The response includes the resolved metadata layout
 and format, component mappings for every environment, SQL/function/runner
-source counts, and effective function packaging. A Quality XLSX projection
-is serialized and checked in memory, with
-`data.plan.components.metadata.quality_excel_round_trip_preflight` set to
-`true`. The response marks skipped assembly, packaging, verification, and
-publication steps as `not_performed`. Dry-run creates no build output.
+source counts, and effective function packaging. It also marks serialization,
+packaging, artifact verification, and publication as `not_performed`; no
+`.builds` directory, lock, staging tree, or package is created.
 
 ## https://datacoolie.github.io/datacoolie/guide/cli/commands/
 
@@ -5767,60 +5704,6 @@ contract. Use the published `latest` alias for current authoring, or pin a
 compatible versioned URL when an artifact must remain reproducible. The
 installed CLI validates with its bundled compatible schema; it does not fetch
 the URL. The Driver does not download it at runtime.
-
-### Author Quality metadata
-
-Use a DataCoolie package compatible with metadata schema `0.3.0` and pin
-`https://datacoolie.github.io/datacoolie/schema/0.3.0/metadata.schema.json` for
-Quality metadata. Define checks in `quality_profiles`, compose them in
-`quality_policies`, and bind a profile and policy from `dataflows[].quality`
-or `quality_assessments`. Keep references in the same workspace. For hand
-editing, use a `quality/` directory under the metadata root.
-
-```text
-metadata/
-└── quality/
-    ├── profiles.yml      # quality_profiles
-    ├── policies.yml      # quality_policies
-    └── assessments.yml   # quality_assessments
-```
-
-The section key inside each file determines its contents. JSON shards and a
-single file containing several sections work with the same metadata schema.
-Use the `preserve` build layout to keep these file boundaries.
-
-Quality inputs and build artifacts can use JSON, YAML, or [XLSX](https://datacoolie.github.io/datacoolie/guide/providers/file/#quality-workbooks).
-JSON is the default build format. Write tolerances as numbers and calendar
-dates in quotes, such as `"2026-01-01"`.
-
-```bash
-dc validate --format json
-dc inspect metadata --section quality_policies --full --format json
-dc build --metadata-format json --format json
-```
-
-Validate the selected build through the CLI, then pass its prepared metadata
-directory to FileProvider. See [Quality overrides](https://datacoolie.github.io/datacoolie/guide/providers/file/#override-quality-sections)
-for explicit section replacement.
-
-- **Inline** evaluates the transformed batch before writing. In `0.3.0`,
-  the supervised Polars C2 runner on Linux/ext4 reads a local Delta snapshot
-  pinned by `source.configure.read_options.version` and appends to a
-  pre-existing local Delta target with fixed schema. Set `mergeSchema: false`
-  in `destination.configure.write_options`. For incremental input, prepare
-  the batch upstream in its own Delta snapshot. The runner rejects
-  Source reads that use watermark state and destinations that replace rows
-  by watermark. The stage is bounded to 100,000 rows and 128 MiB. The runner
-  supports `observe`, `block`, `reject_rows`, and `quarantine`, with
-  publication `off` or `best_effort`. Quarantine uses a separate pre-existing
-  Delta target. Set an owner, access permissions, and retention before routing
-  live data.
-- **Standalone** evaluates the complete snapshot at the local Delta version
-  passed to `DataCoolieDriver.run_quality()` on Polars. The business target
-  is read-only. JSONL result publication supports `off` and `best_effort`.
-- **Spark35** support covers the evaluator. Quality-enabled replay is refused
-  before Source, and enabled Inline requires the supervised runner. Omit the
-  binding or set `quality.enabled: false` for ordinary ETL without Quality.
 
 ### Keep names readable
 
@@ -17367,24 +17250,6 @@ no; —
 Shared schema hints that apply across dataflows. Matched by connection_name + table_name.
 —
 
-quality_assessments[]
-Quality assessment
-conditional; —
-Top-level metadata field.
-—
-
-quality_policies[]
-Quality policy
-conditional; —
-Top-level metadata field.
-—
-
-quality_profiles[]
-Quality profile
-conditional; —
-Top-level metadata field.
-—
-
 extensions
 object (open map)
 no; —
@@ -17399,7 +17264,7 @@ Condition
 Result
 
 at least one of the schema alternatives
-requires all of connections or all of dataflows or all of quality_profiles or all of quality_policies or all of quality_assessments
+requires all of connections or all of dataflows
 
 ### Shared schema hint¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#shared-schema-hint)
 
@@ -18045,12 +17910,6 @@ no; —
 Transformation rules applied between source read and destination write.
 —
 
-dataflows[].quality
-Inline Quality binding
-no; —
-Authored quality value for this object.
-—
-
 dataflows[].configure
 object (open map)
 no; —
@@ -18066,44 +17925,6 @@ Result
 
 at least one of the schema alternatives
 requires all of name or all of dataflow_id
-
-### Inline Quality binding¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#inline-quality-binding)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-dataflows[].quality.enabled
-boolean
-yes; —
-An enabled binding currently stops ETL before Source. Omit the binding or set this field to false for ordinary ETL.
-—
-
-dataflows[].quality.profile_ref
-string
-conditional; —
-Exact profile name in the same workspace. Required when enabled is true.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-dataflows[].quality.policy_ref
-string
-conditional; —
-Exact policy name in the same workspace. Required when enabled is true.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-dataflows[].quality.strategy
-enum: "eager", "lazy", "persist", "stage"
-no; —
-Authored strategy value for this object.
-must be one of "eager", "lazy", "persist", "stage"
-
-dataflows[].quality.quarantine
-QualityTarget
-no; —
-Authored quarantine value for this object.
-—
 
 ## Source¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#source)
 
@@ -18928,180 +18749,6 @@ SQL expression to derive the partition value (e.g. year(event_date)).
 
 How to configure: Destination partitioning (https://datacoolie.github.io/datacoolie/guide/metadata/destination-and-load-patterns/#partition_columns-partition-the-output-table)
 
-## Quality profile¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality-profile)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_profiles[].name
-string
-yes; —
-Authored name value for this object.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-quality_profiles[].workspace_id
-string / null
-no; —
-Authored workspace_id value for this object.
-—
-
-quality_profiles[].checks
-array of QualityCheck
-yes; —
-Authored checks value for this object.
-must contain at least 1 item(s)
-
-## Quality policy¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality-policy)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_policies[].name
-string
-yes; —
-Authored name value for this object.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-quality_policies[].workspace_id
-string / null
-no; —
-Authored workspace_id value for this object.
-—
-
-quality_policies[].row_groups
-array of QualityRowGroup
-no; —
-Authored row_groups value for this object.
-—
-
-quality_policies[].aggregate
-object
-no; —
-Authored aggregate value for this object.
-—
-
-quality_policies[].overall
-object
-no; —
-Authored overall value for this object.
-—
-
-quality_policies[].empty_selection
-enum: "accept", "reject", "undetermined"
-no; default "undetermined"
-Authored empty_selection value for this object.
-must be one of "accept", "reject", "undetermined"
-
-quality_policies[].actions
-QualityActions
-yes; —
-Authored actions value for this object.
-—
-
-quality_policies[].publication
-QualityPublication
-no; —
-Authored publication value for this object.
-—
-
-### quality_policies[].aggregate¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality_policiesaggregate)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_policies[].aggregate.composition
-QualityComposition
-yes; —
-Authored composition value for this object.
-—
-
-### quality_policies[].overall¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality_policiesoverall)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_policies[].overall.require_all_configured_groups
-any
-yes; —
-Authored require_all_configured_groups value for this object.
-must be true
-
-## Quality assessment¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality-assessment)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_assessments[].name
-string
-yes; —
-Authored name value for this object.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-quality_assessments[].workspace_id
-string / null
-no; —
-Authored workspace_id value for this object.
-—
-
-quality_assessments[].profile_ref
-string
-yes; —
-Authored profile_ref value for this object.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-quality_assessments[].policy_ref
-string
-yes; —
-Authored policy_ref value for this object.
-matches pattern ^\S(?:[\s\S]*\S)?$
-
-quality_assessments[].strategy
-enum: "eager", "lazy", "persist", "stage"
-no; —
-Authored strategy value for this object.
-must be one of "eager", "lazy", "persist", "stage"
-
-quality_assessments[].target
-QualityTarget
-yes; —
-Authored target value for this object.
-—
-
-quality_assessments[].selection
-object
-yes; —
-Authored selection value for this object.
-—
-
-### quality_assessments[].selection¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#quality_assessmentsselection)
-
-Authored path
-Type
-Required / default
-Meaning
-Constraints
-
-quality_assessments[].selection.kind
-any
-yes; —
-Authored kind value for this object.
-must be "full"
-
 ## Rejected authored fields¶ (https://datacoolie.github.io/datacoolie/reference/metadata-schema/#rejected-authored-fields)
 
 These source properties are reserved as explicit schema rejections; they are not supported configuration rows. Use the canonical API range contract instead. For remote lower-bound push-down, a canonical binding must declare a lower parameter; without it no lower bound is sent.
@@ -19475,7 +19122,7 @@ Declared configuration for framework loggers.
 
 # Dependency profiles¶ (https://datacoolie.github.io/datacoolie/reference/dependencies/#dependency-profiles)
 
-Requirements below come from pyproject.toml for version 0.3.0. They are allowed package ranges, not a runtime qualification matrix.
+Requirements below come from pyproject.toml for version 0.2.0. They are allowed package ranges, not a runtime qualification matrix.
 
 Python requirement: >=3.11,<4.0.
 
@@ -23394,28 +23041,6 @@ run_maintenance(
 
 Execute one admitted maintenance operation.
 
-#### run_quality
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/orchestration/#datacoolie.orchestration.driver.DataCoolieDriver.run_quality)
-
-```
-run_quality(
-    assessment_name: str,
-    *,
-    version: int,
-    workspace_id: str | None = None,
-    recovery_root: str | PathLike[str] | None = None,
-    log_base_path: str | PathLike[str] | None = None,
-) -> StandaloneQualityOutcome
-```
-
-Evaluate the full retained local Delta snapshot for one assessment.
-
-Any session loggers supplied at Driver construction must already be
-isolated from business data and ETL state. To defer all logging I/O
-until assessment preflight, pass the Quality log root to this call.
-
 #### run_replay
 
 
@@ -23563,7 +23188,6 @@ AttemptRuntimeInfo(
     transform: Optional[TransformRuntimeInfo (https://datacoolie.github.io/datacoolie/reference/api/transformers/#datacoolie.transformers.runtime.TransformRuntimeInfo)] = None,
     destination: Optional[DestinationRuntimeInfo (https://datacoolie.github.io/datacoolie/reference/api/destinations/#datacoolie.destinations.runtime.DestinationRuntimeInfo)] = None,
     watermark: Optional[WatermarkRuntimeInfo (https://datacoolie.github.io/datacoolie/reference/api/watermark/#datacoolie.watermark.runtime.WatermarkRuntimeInfo)] = None,
-    quality: InlineQualificationOutcome | None = None,
 )
 ```
 
@@ -27249,7 +26873,7 @@ schema_hints:
         format: yyyy-MM-dd
 ```
 
-Excel (.xlsx) — flat workbook with one or more supported metadata sheets
+Excel (.xlsx) — flat workbook with one or more of three supported sheets
 (legacy .xls is not supported):
 
 connections sheet — one row per connection:
@@ -27313,7 +26937,6 @@ FileProvider(
     metadata_base_path: Optional[str] = None,
     connections_path: Optional[str] = None,
     schema_hints_path: Optional[str] = None,
-    quality_path: Optional[str] = None,
     watermark_base_path: Optional[str] = None,
     sql_base_path: str | Sequence[str] | None = None,
     enable_cache: bool = True,
@@ -27351,10 +26974,6 @@ in config_path when supplied.
 Optional separate file that provides the
 schema_hints list.  Overrides any schema_hints section
 in config_path when supplied.
-
-Optional JSON, YAML, or XLSX file or directory of Quality shards.
-Each Quality section present in this input replaces that section
-in the main metadata. An empty list clears its section.
 
 Optional root directory for watermark files.
 When omitted, a Driver may bind a runtime state/log-derived path;
@@ -27458,34 +27077,6 @@ cache clear does not reread the platform.  Parsed model memoization is
 discarded here as well; callers cannot accidentally persist mutations
 made to a previously returned DataFlow or Connection object.
 
-#### get_inline_quality
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/metadata/#datacoolie.metadata.file_provider.FileProvider.get_inline_quality)
-
-```
-get_inline_quality(
-    dataflow_id: str,
-    *,
-    quarantine_default: QualityTarget | None = None,
-) -> ResolvedInlineQuality
-```
-
-Resolve an enabled flow and its Quality binding from one loaded document.
-
-#### get_quality_assessment
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/metadata/#datacoolie.metadata.file_provider.FileProvider.get_quality_assessment)
-
-```
-get_quality_assessment(
-    name: str, *, workspace_id: str | None = None
-) -> ResolvedQualityAssessment
-```
-
-Resolve one detached Standalone assessment from the loaded document.
-
 #### get_watermark
 
 
@@ -27496,17 +27087,6 @@ get_watermark(dataflow_id: str) -> Optional[str]
 ```
 
 Return the raw watermark JSON string for dataflow_id, or None.
-
-#### quality_protected_paths
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/metadata/#datacoolie.metadata.file_provider.FileProvider.quality_protected_paths)
-
-```
-quality_protected_paths() -> tuple[str, ...]
-```
-
-Return metadata inputs and ETL state locations for output isolation.
 
 #### update_watermark
 
@@ -28856,17 +28436,6 @@ relative_path_under_base(base_path: str, path: str) -> str
 ```
 
 Relativize a listing entry after canonical sandbox validation.
-
-#### resolve_local_path
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/platforms/#datacoolie.platforms.local_platform.LocalPlatform.resolve_local_path)
-
-```
-resolve_local_path(path: str) -> Path
-```
-
-Return a canonical local path within this platform's configured root.
 
 #### write_bytes
 
@@ -31602,22 +31171,6 @@ add_hash_column(
 ```
 
 Add a stable hash over DataCoolie's canonical scalar payload.
-
-#### assess_delta_snapshot
-
-
-¶ (https://datacoolie.github.io/datacoolie/reference/api/engines/#datacoolie.engines.polars_engine.PolarsEngine.assess_delta_snapshot)
-
-```
-assess_delta_snapshot(
-    path: Path,
-    version: int,
-    profile: QualityProfile,
-    policy: QualityPolicy,
-) -> AssessedSnapshot
-```
-
-Evaluate Quality on one retained, local Delta snapshot.
 
 #### create_dataframe
 

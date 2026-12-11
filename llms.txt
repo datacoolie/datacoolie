@@ -5,7 +5,7 @@
 DataCoolie lets data engineering teams maintain canonical pipeline intent as
 metadata (JSON / YAML / Excel / database / REST API) and execute it on Polars,
 Spark, Fabric, Databricks, or AWS Glue through environment overlays and
-target-specific runners. Version: 0.3.0.
+target-specific runners. Version: 0.2.0.
 
 ## Key Features
 
@@ -39,9 +39,9 @@ target-specific runners. Version: 0.3.0.
 ## Install
 
 ```bash
-python -m pip install "datacoolie[cli,polars-delta]==0.3.0"
+python -m pip install "datacoolie[cli,polars-delta]==0.2.0"
 # or
-python -m pip install "datacoolie[cli,spark-delta]==0.3.0"
+python -m pip install "datacoolie[cli,spark-delta]==0.2.0"
 ```
 
 Use the [installation guide](https://datacoolie.github.io/datacoolie/guide/getting-started/installation/)

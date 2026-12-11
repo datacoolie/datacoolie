@@ -5701,7 +5701,7 @@ support for another Glue version from Python compatibility alone. Review
 and <a href="https://docs.aws.amazon.com/glue/latest/dg/glue-version-support-policy.html">job types</a>.</p>
 <p>Attach the matching <code>datacoolie[aws]</code> package to the job. For an available
 published release, the job argument value is:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>--additional-python-modules = datacoolie[aws]==0.3.0
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>--additional-python-modules = datacoolie[aws]==0.2.0
 </span></code></pre></div>
 <p>Use the matching wheel plus resolved dependencies for an unpublished checkout.
 Freeze compatible Python wheels, including boto3/botocore, rather than resolving
