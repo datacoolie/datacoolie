@@ -26,25 +26,6 @@ def _render() -> str:
     )
 
 
-def test_quality_fields_are_rendered_only_for_the_new_schema() -> None:
-    legacy = render_metadata_reference(
-        resolve_metadata_schema("0.2.0").document, latest_url=LATEST_SCHEMA_URL
-    )
-    quality = render_metadata_reference(
-        resolve_metadata_schema("0.3.0").document, latest_url=LATEST_SCHEMA_URL
-    )
-
-    for path in (
-        "quality_profiles[].checks",
-        "quality_policies[].actions",
-        "quality_assessments[].target",
-        "dataflows[].quality.enabled",
-    ):
-        assert f"| `{path}` |" in quality
-        assert f"| `{path}` |" not in legacy
-    assert "| `dataflows[].quality.policy_ref` | string | conditional;" in quality
-
-
 @pytest.mark.parametrize(("name", "field", "invalid", "expected"), [
     ("ValueRule", "order", -1, "value >= `0`"),
     ("ValueRule", "columns", ["x", "x"], "items must be unique"),

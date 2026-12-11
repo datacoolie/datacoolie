@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,17 +17,6 @@ logger = get_logger(__name__)
 _SINK_DELTA_AVAILABLE = hasattr(pl.LazyFrame, "sink_delta")
 _CHECKPOINT_INTERVAL = 10
 _SCHEMA_MODES = frozenset({"merge", "overwrite"})
-_FIXED_APPEND = ContextVar("polars_delta_fixed_append", default=None)
-
-
-@contextmanager
-def fixed_append(path: str, table: Any):
-    """Constrain the native writer to one admitted existing target."""
-    token = _FIXED_APPEND.set((path, table))
-    try:
-        yield
-    finally:
-        _FIXED_APPEND.reset(token)
 
 
 def validate_write_options(
@@ -145,23 +132,6 @@ def write_path(
     delta_table_cls: type,
 ) -> None:
     options = validate_write_options(options, mode=mode)
-    fixed_target = _FIXED_APPEND.get()
-    if fixed_target is not None:
-        from deltalake import PostCommitHookProperties
-
-        expected_path, table = fixed_target
-        if (path != expected_path or mode != LoadType.APPEND.value or partition_columns
-                or storage_options or options != {"schema_mode": None} or not _SINK_DELTA_AVAILABLE):
-            raise EngineError("Native fixed-schema Delta append contract was violated")
-        df.sink_delta(
-            table, mode="append", delta_write_options={
-                "schema_mode": None,
-                "post_commithook_properties": PostCommitHookProperties(
-                    create_checkpoint=False, cleanup_expired_logs=False,
-                ),
-            },
-        )
-        return
     if mode in (LoadType.OVERWRITE.value, LoadType.FULL_LOAD.value):
         delta_mode, schema_mode = "overwrite", "overwrite"
     elif mode == LoadType.APPEND.value:

@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 from datacoolie.core.constants import DataFlowStatus, ExecutionType
 from datacoolie.core.models.run_config import DataCoolieRunConfig
+from datacoolie import __version__
 from datacoolie.destinations.runtime import DestinationRuntimeInfo
 from datacoolie.logging.persistence.projection import (
     build_dataflow_entry,
@@ -64,7 +65,6 @@ from tests.unit.logging.support import make_dataflow
 
 
 FIXTURE_VERSION = 7
-FIXTURE_PRODUCER_VERSION = "0.2.0"
 GENERATOR_VERSION = "t7-2026-10-11"
 FIXTURE_PROFILE = "canonical-execution-v7-t7-terminal-cases"
 SESSION_ID = "fixture-v7-session"
@@ -969,7 +969,7 @@ def _manifest(streams: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
         }
     return {
         "schema_version": FIXTURE_VERSION,
-        "producer_version": FIXTURE_PRODUCER_VERSION,
+        "producer_version": __version__,
         "generator_version": GENERATOR_VERSION,
         "fixture_profile": FIXTURE_PROFILE,
         "schema_file": "schema.json",
@@ -984,8 +984,7 @@ def generate(output_dir: str | Path) -> Path:
 
     target = Path(output_dir)
     target.mkdir(parents=True, exist_ok=True)
-    with patch("datacoolie.logging.persistence.projection.__version__", FIXTURE_PRODUCER_VERSION):
-        streams = _records()
+    streams = _records()
     for filename, records in streams.items():
         payload = b"".join(encode_json_line(record) for record in records)
         (target / filename).write_bytes(payload)

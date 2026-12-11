@@ -3,15 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from typing import Any
-from datacoolie.core.exceptions import MetadataError
-from datacoolie.metadata.documents.parsers import (
-    QUALITY_SECTION_KEYS,
-    has_quality_metadata,
-    parse_json_document,
-)
-from datacoolie.metadata.documents.quality import validate_quality_schema_markers
 from datacoolie.utils.identity import normalize_workspace_id, is_usable_identifier, normalize_document_workspace
 
 from .documents import SECTION_KEYS, MetadataSnapshot
@@ -21,7 +15,6 @@ from .errors import ProjectValidationError
 _ALLOWED_KEYS = {"$schema", "patches", *SECTION_KEYS}
 _PATCH_TYPES = set(SECTION_KEYS)
 _IDENTITY_FIELDS = {
-    **{section: {"name", "workspace_id"} for section in QUALITY_SECTION_KEYS},
     "connections": {"name", "connection_id", "workspace_id"},
     "dataflows": {"name", "dataflow_id", "workspace_id"},
     "schema_hints": {
@@ -108,11 +101,6 @@ def _validate_overlay(value: Any, path: Path) -> dict[str, Any]:
 
 
 def _item_key(section: str, item: dict[str, Any], index: int) -> Any:
-    if section in QUALITY_SECTION_KEYS:
-        name = item.get("name")
-        if not isinstance(name, str) or not name or name != name.strip():
-            raise ProjectValidationError(f"{section}[{index}] requires an exact non-blank name")
-        return (normalize_workspace_id(item.get("workspace_id")), name)
     if section in {"connections", "dataflows"}:
         id_field = "connection_id" if section == "connections" else "dataflow_id"
         explicit = item.get(id_field)
@@ -189,14 +177,6 @@ def _merge_local_hints(
     return merged
 
 
-def _merge_dataflow(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    merged = _deep_merge(base, patch)
-    quality = patch.get("quality")
-    if isinstance(quality, dict) and "quarantine" in quality:
-        merged["quality"]["quarantine"] = deepcopy(quality["quarantine"])
-    return merged
-
-
 def _merge_dataflow_patch(
     base: dict[str, Any],
     patch: dict[str, Any],
@@ -204,7 +184,7 @@ def _merge_dataflow_patch(
 ) -> dict[str, Any]:
     """Deep-merge one dataflow patch, preserving local hint columns."""
 
-    merged = _merge_dataflow(base, patch)
+    merged = _deep_merge(base, patch)
     patch_transform = patch.get("transform")
     if not isinstance(patch_transform, dict) or "schema_hints" not in patch_transform:
         return merged
@@ -235,18 +215,7 @@ def _merge_section(base: list[dict[str, Any]], update: list[dict[str, Any]], sec
         base_map[key] = item
     for index, item in enumerate(update):
         item = deepcopy(item)
-        if section in QUALITY_SECTION_KEYS and normalize_workspace_id(item.get("workspace_id")) is None:
-            scopes = {
-                normalize_workspace_id(row.get("workspace_id"))
-                for row in base if row.get("name") == item.get("name")
-            }
-            if len(scopes) > 1:
-                raise ProjectValidationError(f"Ambiguous overlay {section} name; specify workspace_id")
-            if scopes:
-                scope = scopes.pop()
-                if scope is not None:
-                    item["workspace_id"] = scope
-        elif section in {"connections", "dataflows"}:
+        if section in {"connections", "dataflows"}:
             id_field = "connection_id" if section == "connections" else "dataflow_id"
             field = id_field if is_usable_identifier(item.get(id_field)) else "name"
             scope = normalize_workspace_id(item.get("workspace_id"))
@@ -261,8 +230,7 @@ def _merge_section(base: list[dict[str, Any]], update: list[dict[str, Any]], sec
                 canonical = candidates[0]
                 if is_usable_identifier(canonical.get(id_field)) and not is_usable_identifier(item.get(id_field)):
                     item[id_field] = canonical[id_field]
-                if "workspace_id" in canonical:
-                    item["workspace_id"] = canonical["workspace_id"]
+                item["workspace_id"] = canonical.get("workspace_id")
         key = _item_key(section, item, index)
         if key in update_map:
             raise ProjectValidationError(f"Duplicate overlay {section} identity: {key!r}")
@@ -272,8 +240,6 @@ def _merge_section(base: list[dict[str, Any]], update: list[dict[str, Any]], sec
         if key in update_map:
             if section == "schema_hints":
                 result.append(_merge_schema_group(item, update_map[key], str(key)))
-            elif section == "dataflows":
-                result.append(_merge_dataflow(item, update_map[key]))
             else:
                 result.append(_deep_merge(item, update_map[key]))
         else:
@@ -303,7 +269,7 @@ def _apply_patches(metadata: dict[str, Any], patches: list[dict[str, Any]]) -> N
                     metadata["schema_hints"][group_index]["hints"][hint_index], patch
                 )
         else:
-            for item_index, candidate in enumerate(canonical.get(kind, [])):
+            for item_index, candidate in enumerate(canonical[kind]):
                 if _matches(candidate, where):
                     matches.append((item_index, {}))
             if "name" in where and len(matches) > 1:
@@ -328,11 +294,9 @@ def load_overlay(metadata_root: Path, environment: str) -> tuple[dict[str, Any],
     if not path.is_file():
         return {}, None
     try:
-        value = parse_json_document(path.read_text(encoding="utf-8"), str(path))
-    except OSError as exc:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
         raise ProjectValidationError(f"Cannot read environment overlay: {path}") from exc
-    except MetadataError as exc:
-        raise ProjectValidationError(f"Cannot read environment overlay: {path}: {exc}") from exc
     return _validate_overlay(value, path), path
 
 
@@ -346,21 +310,8 @@ def resolve_environment(snapshot: MetadataSnapshot, environment: str) -> tuple[d
     overlay, path = load_overlay(snapshot.root if snapshot.root.is_dir() else snapshot.root.parent, environment)
     if not overlay:
         return metadata, path
-    try:
-        validate_quality_schema_markers(
-            [
-                (document["$schema"], str(origin))
-                for document, origin in ((metadata, snapshot.root), (overlay, path))
-                if "$schema" in document
-            ],
-            quality_present=has_quality_metadata(metadata) or has_quality_metadata(overlay),
-        )
-    except MetadataError as exc:
-        raise ProjectValidationError(str(exc)) from exc
     _apply_patches(metadata, overlay.get("patches", []))
     for section in SECTION_KEYS:
-        if section in QUALITY_SECTION_KEYS and section not in metadata and section not in overlay:
-            continue
         metadata[section] = _merge_section(
             metadata.get(section, []),
             overlay.get(section, []),

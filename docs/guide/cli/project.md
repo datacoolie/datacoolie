@@ -57,11 +57,9 @@ Component roots must be relative, must not contain a drive or URI scheme, must
 not overlap one another, and must not start with `.builds`, `.runtime`,
 `.releases`, or `runners` (these are reserved for generated/runtime state and
 project tooling). Metadata files may be named freely, including
-shards in nested folders, as long as their contents use section wrappers such as
+shards in nested folders, as long as their contents use the section wrappers
 `{"connections": [...]}`, `{"dataflows": [...]}`, or
-`{"schema_hints": [...]}`. Quality metadata uses the
-[schema 0.3.0 sections](../metadata/index.md#author-quality-metadata).
-`metadata/environments/<env>.json` is reserved for
+`{"schema_hints": [...]}`. `metadata/environments/<env>.json` is reserved for
 the environment overlay and is not loaded as common metadata.
 
 `dc init` declares `metadata`, `sql`, and `functions` with these defaults and
@@ -110,12 +108,6 @@ The output setting can be committed in `datacoolie.yml` or overridden for one
 
 Supported formats are JSON, YAML, and XLSX. YAML output requires the `cli`
 extra; XLSX output requires `datacoolie[metadata-excel]`.
-Quality metadata can round-trip through XLSX with DataCoolie 0.3.0. Builds
-keep `dataflows[].quality` and the three Quality sections through the
-[workbook layout](../providers/file.md#quality-workbooks). For an unrepresentable
-projection, `dc metadata convert` and `dc build` report an error before
-replacing the output or publishing the build. Keep project-owned `extensions`
-in a JSON or YAML shard.
 
 ### Environment overlays
 
@@ -137,20 +129,13 @@ groups and dataflow-local `transform.schema_hints`, which merge by
 `column_name`. Duplicate identities are errors.
 
 Patches run before section entries are merged. Each patch has exactly
-`match: {type, where}` and a non-empty `patch`. The type can be
-`connections`, `dataflows`, or `schema_hints`. Projects using metadata schema
-`0.3.0` can also target `quality_profiles`, `quality_policies`, and
-`quality_assessments`. `where` uses nested equality
+`match: {type, where}` and a non-empty `patch`; `type` is one of
+`connections`, `dataflows`, or `schema_hints`. `where` uses nested equality
 with AND semantics and must not contain arrays or empty objects. Matching is
 against a canonical pre-patch snapshot for each patch, patches are applied in
 file order, and zero matches fail validation. Identity fields cannot be
 changed, including `workspace_id`, and there is no deletion operator. A name
 selector matching multiple connections/dataflows fails; supply workspace and ID.
-
-Quality resources match by exact name and workspace. An override replaces
-each supplied array in full, including checks and composition children.
-To change a flow's quarantine destination, supply the complete new binding.
-Use compatible schema markers in common metadata and its environment overlay.
 
 For example, a common connection can keep its identity while changing only a
 production database, and a dataflow can replace one nested filter:
@@ -397,8 +382,6 @@ the Driver.
 Use `dc build --dry-run --format json` to inspect the exact local decisions
 before writing anything. The response includes the resolved metadata layout
 and format, component mappings for every environment, SQL/function/runner
-source counts, and effective function packaging. A Quality XLSX projection
-is serialized and checked in memory, with
-`data.plan.components.metadata.quality_excel_round_trip_preflight` set to
-`true`. The response marks skipped assembly, packaging, verification, and
-publication steps as `not_performed`. Dry-run creates no build output.
+source counts, and effective function packaging. It also marks serialization,
+packaging, artifact verification, and publication as `not_performed`; no
+`.builds` directory, lock, staging tree, or package is created.

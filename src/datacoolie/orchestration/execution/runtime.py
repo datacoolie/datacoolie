@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from datacoolie.core.constants import DataFlowStatus
 from datacoolie.core.models.metrics import ExecutionMetrics
@@ -15,9 +15,6 @@ from datacoolie.transformers.runtime import TransformRuntimeInfo
 from datacoolie.watermark.runtime import WatermarkRuntimeInfo
 from datacoolie.utils.identity import generate_unique_id
 
-if TYPE_CHECKING:
-    from datacoolie.orchestration.execution.inline_quality import InlineQualificationOutcome
-
 
 @dataclass
 class AttemptRuntimeInfo(RuntimeInfo):
@@ -26,7 +23,6 @@ class AttemptRuntimeInfo(RuntimeInfo):
     transform: Optional[TransformRuntimeInfo] = None
     destination: Optional[DestinationRuntimeInfo] = None
     watermark: Optional[WatermarkRuntimeInfo] = None
-    quality: InlineQualificationOutcome | None = None
 
 
 @dataclass

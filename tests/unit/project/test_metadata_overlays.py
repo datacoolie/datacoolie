@@ -7,7 +7,7 @@ import pytest
 from datacoolie.project.documents import load_snapshot
 from datacoolie.project.overlays import resolve_environment
 from datacoolie.project.errors import ProjectValidationError
-from datacoolie.project.build.metadata import project_metadata_files
+from datacoolie.project.build.publisher import _preserve_documents
 
 
 def _write(path: Path, value: object) -> None:
@@ -64,10 +64,10 @@ def test_workspace_overlay_and_provenance_preserve_shard_ownership(tmp_path):
     snapshot = load_snapshot(root)
     resolved, _ = resolve_environment(snapshot, "test")
     assert [row["configure"]["host"] for row in resolved["connections"]] == ["ws-a", "updated"]
-    files = project_metadata_files(snapshot, resolved, layout="preserve", fmt="preserve")
-    output = {file.relative_path: file.document for file in files}
-    assert output["ws-a.json"]["connections"][0]["connection_id"] == "id-ws-a"
-    assert output["ws-b.json"]["connections"][0]["configure"]["host"] == "updated"
+    output = tmp_path / "output"
+    _preserve_documents(snapshot, resolved, output_root=output, fmt="preserve")
+    assert json.loads((output / "ws-a.json").read_text())["connections"][0]["connection_id"] == "id-ws-a"
+    assert json.loads((output / "ws-b.json").read_text())["connections"][0]["configure"]["host"] == "updated"
 
 
 @pytest.mark.parametrize("overlay", [

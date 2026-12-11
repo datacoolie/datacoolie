@@ -17,16 +17,11 @@ Catalog support:
 from __future__ import annotations
 
 from datetime import date, datetime, time as datetime_time
-from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import polars as pl
-
-if TYPE_CHECKING:
-    from datacoolie.core.models.quality import QualityPolicy, QualityProfile
-    from datacoolie.engines._polars.quality_snapshot import AssessedSnapshot
 
 from datacoolie.core.constants import Format
 from datacoolie.core.exceptions import EngineError
@@ -561,14 +556,6 @@ class PolarsEngine(BaseEngine["pl.LazyFrame"]):
                 storage_options=self._storage_options,
             )
         raise EngineError(f"PolarsEngine.read_table: unsupported format {fmt!r}")
-
-    def assess_delta_snapshot(
-        self, path: Path, version: int, profile: QualityProfile, policy: QualityPolicy,
-    ) -> AssessedSnapshot:
-        """Evaluate Quality on one retained, local Delta snapshot."""
-        from datacoolie.engines._polars.quality_snapshot import assess_snapshot
-
-        return assess_snapshot(self.delta, path, version, profile, policy)
 
     def read_path(
         self,

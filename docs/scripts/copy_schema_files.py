@@ -6,19 +6,16 @@ Single source of truth lives in:
 Published at:
   https://datacoolie.github.io/datacoolie/schema/<schema-relative-path>
 
-The generated ``latest`` path is a byte-identical alias of the stable schema
-selected by the framework that builds the docs. The CLI resolves its installed
-framework's bundled schema offline.
+The generated ``latest`` path is a byte-identical alias of the highest stable
+version. It is public authoring/discovery metadata only; the CLI still resolves
+the installed framework's bundled version offline.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import shutil
 from pathlib import Path
-
-from datacoolie.project.schema import resolve_metadata_schema
 
 
 def _load_index_tools():
@@ -42,11 +39,7 @@ def on_pre_build(config) -> None:  # noqa: ANN001
         path.relative_to(project_schemas).as_posix()
         for path in project_schemas.rglob("*.json")
     }
-    reference = resolve_metadata_schema().descriptor
-    public_index_bytes = index_tools.public_index_bytes(
-        project_schemas, latest_version=reference.version
-    )
-    public_index = json.loads(public_index_bytes)
+    public_index = index_tools.build_public_index(project_schemas)
     expected.add(index_tools.LATEST_SCHEMA_PATH)
     if destination_root.exists():
         for stale in destination_root.rglob("*.json"):
@@ -64,4 +57,6 @@ def on_pre_build(config) -> None:  # noqa: ANN001
     latest_destination = destination_root / index_tools.LATEST_SCHEMA_PATH
     latest_destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(latest_source, latest_destination)
-    (destination_root / "index.json").write_bytes(public_index_bytes)
+    (destination_root / "index.json").write_bytes(
+        index_tools.public_index_bytes(project_schemas)
+    )

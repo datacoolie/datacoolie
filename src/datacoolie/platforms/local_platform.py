@@ -77,10 +77,6 @@ class LocalPlatform(BasePlatform):
             return resolved
         return p
 
-    def resolve_local_path(self, path: str) -> Path:
-        """Return a canonical local path within this platform's configured root."""
-        return self._resolve(path).resolve()
-
     def read_file_under_base(self, base_path: str, relative_path: str) -> str:
         """Read a resource while enforcing the selected base's real path.
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 from enum import Enum
 from typing import Dict
 
-QUALITY_SECTION_KEYS = ("quality_profiles", "quality_policies", "quality_assessments")
 
 # ---------------------------------------------------------------------------
 # Enums
